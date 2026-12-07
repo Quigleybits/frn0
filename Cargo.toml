@@ -1,0 +1,29 @@
+[package]
+name = "frn0"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-crate #![no_std] static PIE x86_64 Linux TUI file browser & safe editor"
+license = "MIT"
+repository = "https://github.com/Quigleybits/frn0"
+readme = "README.md"
+keywords = ["tui", "file-manager", "no-std", "linux", "terminal"]
+categories = ["command-line-utilities"]
+build = "build.rs"
+
+[lib]
+name = "frn0"
+path = "src/lib.rs"
+
+[[bin]]
+name = "frn0"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
