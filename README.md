@@ -49,14 +49,7 @@ grep -F "  $tgz" SHA256SUMS | sha256sum -c - &&
   install -Dm755 "${tgz%.tar.gz}/frn0" ~/.local/bin/frn0
 ```
 
-### Arch Linux / Omarchy (`PKGBUILD`)
-
-```sh
-git clone --depth 1 https://github.com/Quigleybits/frn0.git
-cd frn0/contrib/arch && makepkg -si
-```
-
-The Arch package installs `frn0` with zero runtime dependencies (`depends=()`).
+If you previously installed `frn0` as a local Arch package (`pacman -Qm frn0`), remove it with `sudo pacman -R frn0` and install the pre-built GitHub Release binary above instead.
 
 ### Build from source
 

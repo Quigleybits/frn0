@@ -21,7 +21,6 @@
 
 ## Install
 - GitHub Release static tarball (verified with SHA256SUMS): https://github.com/Quigleybits/frn0/releases
-- Arch Linux / Omarchy: `git clone --depth 1 https://github.com/Quigleybits/frn0.git && cd frn0/contrib/arch && makepkg -si`
 - Build from source: `./build.sh` (requires stable Rust, C linker driver `cc`/`gcc`, and `binutils`; writes stripped static PIE binary to `dist/frn0`)
 
 ## CLI usage
