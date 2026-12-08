@@ -25,7 +25,7 @@ if [[ -f "$FRN0_DIR/Cargo.lock" ]]; then
     LOCKED_ARGS+=(--locked)
 fi
 
-cargo build --manifest-path "$FRN0_DIR/Cargo.toml" "${LOCKED_ARGS[@]}" --release --target x86_64-unknown-linux-gnu
+cargo build --manifest-path "$FRN0_DIR/Cargo.toml" "${LOCKED_ARGS[@]}" --release --config 'profile.release.strip=false' --target x86_64-unknown-linux-gnu
 
 BIN_UNSTRIPPED="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/frn0"
 BIN_DST="$DIST_DIR/frn0"

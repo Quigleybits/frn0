@@ -2,6 +2,15 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if target_os != "linux" || target_arch != "x86_64" {
+        eprintln!(
+            "error: frn0 only supports x86_64 Linux (target_arch={target_arch:?}, target_os={target_os:?})"
+        );
+        std::process::exit(1);
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let link_ld = manifest_dir.join("link.ld");
     println!("cargo:rerun-if-changed={}", link_ld.display());
