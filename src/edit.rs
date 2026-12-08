@@ -77,7 +77,10 @@ impl Preview {
     }
 
     pub fn rel_path(&self) -> &[u8] {
-        &self.arena.as_slice()[PREVIEW_PATH_OFF..PREVIEW_PATH_OFF + self.path_len]
+        self.arena
+            .as_slice()
+            .get(PREVIEW_PATH_OFF..PREVIEW_PATH_OFF + self.path_len)
+            .unwrap_or_else(|| crate::bad_arena_view())
     }
 
     pub fn filename(&self) -> &[u8] {
@@ -86,7 +89,11 @@ impl Preview {
 
     pub fn text(&self) -> &[u8] {
         match self.state {
-            PreviewState::Text { len, .. } => &self.arena.as_slice()[..len],
+            PreviewState::Text { len, .. } => self
+                .arena
+                .as_slice()
+                .get(..len)
+                .unwrap_or_else(|| crate::bad_arena_view()),
             _ => &[],
         }
     }
@@ -185,11 +192,17 @@ impl Editor {
     }
 
     pub fn text(&self) -> &[u8] {
-        &self.arena.as_slice()[..self.state.len]
+        self.arena
+            .as_slice()
+            .get(..self.state.len)
+            .unwrap_or_else(|| crate::bad_arena_view())
     }
 
     pub fn rel_path(&self) -> &[u8] {
-        &self.arena.as_slice()[PATH_OFF..PATH_OFF + self.path_len]
+        self.arena
+            .as_slice()
+            .get(PATH_OFF..PATH_OFF + self.path_len)
+            .unwrap_or_else(|| crate::bad_arena_view())
     }
 
     pub fn filename(&self) -> &[u8] {
@@ -343,7 +356,7 @@ impl Editor {
             return true;
         }
         let arena = self.arena.as_mut_slice();
-        let sep = usize::from(!old_root.ends_with(b"/"));
+        let sep = usize::from(old_root.last() != Some(&b'/'));
         let full_len = old_root.len() + sep + self.path_len;
         if full_len > SAVE_CAP {
             return false;
@@ -392,13 +405,18 @@ impl Editor {
         s.set_cursor(&self.arena.as_slice()[..EDIT_CAP], pos);
     }
 
+    pub fn goto_line_col(&mut self, line_1: usize, col_1: usize) {
+        let s = &mut self.state;
+        s.goto_line_col(&self.arena.as_slice()[..EDIT_CAP], line_1, col_1);
+    }
+
     pub fn ensure_cursor_visible(&mut self, view_rows: usize, text_cols: usize) {
         let s = &mut self.state;
         s.ensure_cursor_visible(&self.arena.as_slice()[..EDIT_CAP], view_rows, text_cols);
     }
 
     #[inline(never)]
-    pub fn handle_key(&mut self, ev: Event, page: isize) -> Result<bool, &'static [u8]> {
+    pub fn handle_key(&mut self, ev: Event, page: isize) -> Result<bool, ()> {
         let s = &mut self.state;
         let buf = &mut self.arena.as_mut_slice()[..EDIT_CAP];
         let mut edited = false;
@@ -422,7 +440,7 @@ impl Editor {
                     _ => return Ok(false),
                 };
                 if !s.insert_char(buf, ch) {
-                    return Err(b"editor buffer full (1 MiB)");
+                    return Err(());
                 }
                 edited = true;
             }

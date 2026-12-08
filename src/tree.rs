@@ -21,13 +21,17 @@ const DENTS_OFF: usize = NAME_POOL_CAP;
 const PARENT_OFF: usize = DENTS_OFF + GETDENTS_CAP;
 const TREE_ARENA_CAP: usize = PARENT_OFF + MAX_PATH_BYTES;
 
-const FLAG_EXPANDED: u8 = 1 << 0;
-const FLAG_LOADED: u8 = 1 << 1;
+const DEPTH_MASK: u8 = 0x3f;
+const FLAG_EXPANDED: u8 = 0x40;
+const FLAG_LOADED: u8 = 0x80;
 
 const _: () = assert!(
     DT_DIR as u16 == S_IFDIR >> 12
         && DT_REG as u16 == S_IFREG >> 12
         && DT_LNK as u16 == S_IFLNK >> 12
+        && MAX_ENTRIES <= i16::MAX as usize + 1
+        && MAX_WALK_DEPTH <= DEPTH_MASK
+        && core::mem::size_of::<Entry>() == 16
 );
 
 #[repr(u8)]
@@ -39,28 +43,16 @@ pub enum EntryKind {
     Other = 3,
 }
 
-impl EntryKind {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => EntryKind::Dir,
-            1 => EntryKind::File,
-            2 => EntryKind::Symlink,
-            _ => EntryKind::Other,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub path_off: u32,
     pub path_len: u16,
     pub name_off: u16,
-    pub parent_idx: i32,
-    pub first_child: i32,
-    pub next_sibling: i32,
-    pub depth: u8,
-    pub kind: u8,
-    pub flags: u8,
+    pub parent_idx: i16,
+    pub first_child: i16,
+    pub next_sibling: i16,
+    depth_flags: u8,
+    pub kind: EntryKind,
 }
 
 impl Entry {
@@ -71,45 +63,48 @@ impl Entry {
         parent_idx: 0,
         first_child: 0,
         next_sibling: 0,
-        depth: 0,
-        kind: 0,
-        flags: 0,
+        depth_flags: 0,
+        kind: EntryKind::Dir,
     };
     pub fn kind(&self) -> EntryKind {
-        EntryKind::from_u8(self.kind)
+        self.kind
+    }
+
+    pub fn depth(&self) -> u8 {
+        self.depth_flags & DEPTH_MASK
     }
 
     pub fn is_expanded(&self) -> bool {
-        (self.flags & FLAG_EXPANDED) != 0
+        (self.depth_flags & FLAG_EXPANDED) != 0
     }
 
     pub fn set_expanded(&mut self, v: bool) {
         if v {
-            self.flags |= FLAG_EXPANDED;
+            self.depth_flags |= FLAG_EXPANDED;
         } else {
-            self.flags &= !FLAG_EXPANDED;
+            self.depth_flags &= !FLAG_EXPANDED;
         }
     }
 
     pub fn is_loaded(&self) -> bool {
-        (self.flags & FLAG_LOADED) != 0
+        (self.depth_flags & FLAG_LOADED) != 0
     }
 
     pub fn set_loaded(&mut self) {
-        self.flags |= FLAG_LOADED;
+        self.depth_flags |= FLAG_LOADED;
     }
 }
 
 #[repr(C)]
 pub struct Tree {
-    entries: MmapVec<Entry>,
-    visible: MmapVec<u32>,
+    entries: MmapVec<Entry, MAX_ENTRIES>,
+    visible: MmapVec<u32, MAX_ENTRIES>,
     arena: MmapBytes<TREE_ARENA_CAP>,
     name_used: usize,
     pub selected: usize,
     pub scroll: usize,
     pub filter_len: usize,
-    root_first_child: i32,
+    root_first_child: i16,
     root_loaded: bool,
     full_walk_done: bool,
     hard_truncated: bool,
@@ -124,8 +119,8 @@ impl Tree {
     #[inline(never)]
     pub fn new() -> Self {
         Self {
-            entries: MmapVec::with_capacity(MAX_ENTRIES),
-            visible: MmapVec::with_capacity(MAX_ENTRIES),
+            entries: MmapVec::new(),
+            visible: MmapVec::new(),
             arena: MmapBytes::alloc(),
             name_used: 0,
             root_first_child: -1,
@@ -158,11 +153,7 @@ impl Tree {
     }
 
     pub fn visible_entry_idx(&self, vis: usize) -> Option<usize> {
-        if vis < self.visible.len() {
-            Some(self.visible[vis] as usize)
-        } else {
-            None
-        }
+        self.visible.as_slice().get(vis).map(|&index| index as usize)
     }
 
     pub fn selected_entry_idx(&self) -> Option<usize> {
@@ -213,13 +204,22 @@ impl Tree {
         entry_basename(&self.entries[idx], self.names())
     }
 
-    pub fn load_root(&mut self, root: &RootDir) -> Result<(), FsError> {
-        let res = self.load_dir_children(root, -1);
+    pub fn load_root(&mut self, root: &RootDir, pin_file: Option<&[u8]>) -> Result<(), FsError> {
+        let res = self.load_dir_children_with(root, -1, pin_file);
         self.rebuild_visible(root);
         res
     }
 
-    pub fn load_dir_children(&mut self, root: &RootDir, dir_idx: i32) -> Result<(), FsError> {
+    pub fn load_dir_children(&mut self, root: &RootDir, dir_idx: i16) -> Result<(), FsError> {
+        self.load_dir_children_with(root, dir_idx, None)
+    }
+
+    fn load_dir_children_with(
+        &mut self,
+        root: &RootDir,
+        dir_idx: i16,
+        pin_file: Option<&[u8]>,
+    ) -> Result<(), FsError> {
         let (parent_len, child_depth) = if dir_idx < 0 {
             if self.root_loaded {
                 return Ok(());
@@ -231,7 +231,8 @@ impl Tree {
             if e.kind() != EntryKind::Dir || e.is_loaded() {
                 return Ok(());
             }
-            if e.depth >= MAX_WALK_DEPTH {
+            let edepth = e.depth();
+            if edepth >= MAX_WALK_DEPTH {
                 self.hard_truncated = true;
                 self.truncated = true;
                 self.entries[d].set_loaded();
@@ -241,7 +242,7 @@ impl Tree {
             let start = e.path_off as usize;
             let (names, parent_scratch) = self.arena.as_mut_slice().split_at_mut(PARENT_OFF);
             frn0::copy_trunc(parent_scratch, &names[start..start + plen]);
-            (plen, e.depth + 1)
+            (plen, edepth + 1)
         };
 
         let dir_path = if parent_len == 0 {
@@ -262,6 +263,21 @@ impl Tree {
         let (names, rest) = self.arena.as_mut_slice().split_at_mut(DENTS_OFF);
         let (dents, parent_scratch) = rest.split_at_mut(GETDENTS_CAP);
 
+        // Reserve a row first for a verified direct root file target so truncation
+        // (entry or name-pool cap) or `.git` skipping can never omit it from the tree.
+        if let Some(leaf) = pin_file {
+            let _ = alloc_push_entry(
+                &mut self.entries,
+                names,
+                &mut self.name_used,
+                b"",
+                leaf,
+                dir_idx,
+                child_depth,
+                EntryKind::File,
+            );
+        }
+
         let outcome = frn0::drive_dir_batches(
             &mut self.entries,
             dents,
@@ -270,7 +286,7 @@ impl Tree {
             EINTR,
             |entries, mut rem| {
                 while let Some((name, d_type)) = next_real_dirent(&mut rem) {
-                    if name == b".git" {
+                    if name == b".git" || pin_file == Some(name) {
                         continue;
                     }
                     if frn0::has_byte(name, b'/') {
@@ -295,34 +311,26 @@ impl Tree {
                     } else {
                         d_type
                     };
-                    let Some((path_off, path_len, name_off)) = alloc_path_into(
-                        names,
-                        &mut self.name_used,
-                        &parent_scratch[..parent_len],
-                        name,
-                    ) else {
-                        self.hard_truncated = true;
-                        self.truncated = true;
-                        continue;
-                    };
                     let kind = match dt {
                         DT_DIR => EntryKind::Dir,
                         DT_REG => EntryKind::File,
                         DT_LNK => EntryKind::Symlink,
                         _ => EntryKind::Other,
                     };
-
-                    let _ = entries.push(Entry {
-                        path_off,
-                        path_len,
-                        name_off,
-                        parent_idx: dir_idx,
-                        first_child: -1,
-                        next_sibling: -1,
-                        depth: child_depth,
-                        kind: kind as u8,
-                        flags: 0,
-                    });
+                    if !alloc_push_entry(
+                        entries,
+                        names,
+                        &mut self.name_used,
+                        &parent_scratch[..parent_len],
+                        name,
+                        dir_idx,
+                        child_depth,
+                        kind,
+                    ) {
+                        self.hard_truncated = true;
+                        self.truncated = true;
+                        continue;
+                    }
                     if entries.is_full() {
                         return frn0::DirBatchStep::EntriesFull;
                     }
@@ -353,13 +361,13 @@ impl Tree {
             sort_entry_slice(&mut ents[start_idx..end_idx], &self.arena.as_slice()[..NAME_POOL_CAP]);
             let mut i = start_idx;
             while i < end_idx {
-                ents[i].next_sibling = if i + 1 < end_idx { (i + 1) as i32 } else { -1 };
+                ents[i].next_sibling = if i + 1 < end_idx { (i + 1) as i16 } else { -1 };
                 i += 1;
             }
             if dir_idx < 0 {
-                self.root_first_child = start_idx as i32;
+                self.root_first_child = start_idx as i16;
             } else {
-                ents[dir_idx as usize].first_child = start_idx as i32;
+                ents[dir_idx as usize].first_child = start_idx as i16;
             }
         }
         if dir_idx < 0 {
@@ -392,7 +400,7 @@ impl Tree {
             }
             let e = self.entries[idx];
             if e.kind() == EntryKind::Dir && !e.is_loaded() {
-                if self.load_dir_children(root, idx as i32).is_err() {
+                if self.load_dir_children(root, idx as i16).is_err() {
                     self.truncated = true;
                     incomplete = true;
                 }
@@ -494,7 +502,7 @@ impl Tree {
 
     fn set_dir_expanded(&mut self, root: &RootDir, idx: usize, expand: bool) -> Result<(), FsError> {
         if expand && !self.entries[idx].is_loaded() {
-            self.load_dir_children(root, idx as i32)?;
+            self.load_dir_children(root, idx as i16)?;
         }
         self.entries[idx].set_expanded(expand);
         self.rebuild_visible(root);
@@ -547,7 +555,7 @@ impl Tree {
         false
     }
 
-    fn find_child_by_name(&self, parent_idx: i32, name: &[u8]) -> Option<usize> {
+    fn find_child_by_name(&self, parent_idx: i16, name: &[u8]) -> Option<usize> {
         let mut cur = if parent_idx < 0 {
             self.root_first_child
         } else {
@@ -568,7 +576,7 @@ impl Tree {
         if rel.is_empty() || rel == b"." {
             return;
         }
-        let mut parent = -1i32;
+        let mut parent = -1i16;
         let mut start = 0usize;
         let mut i = 0usize;
         while i <= rel.len() {
@@ -585,12 +593,12 @@ impl Tree {
                     break;
                 }
                 if !self.entries[idx].is_loaded() {
-                    if self.load_dir_children(root, idx as i32).is_err() {
+                    if self.load_dir_children(root, idx as i16).is_err() {
                         break;
                     }
                 }
                 self.entries[idx].set_expanded(true);
-                parent = idx as i32;
+                parent = idx as i16;
                 start = i + 1;
             }
             i += 1;
@@ -701,24 +709,40 @@ impl Tree {
 }
 
 #[inline(never)]
-fn alloc_path_into(
+#[allow(clippy::too_many_arguments)]
+fn alloc_push_entry(
+    entries: &mut MmapVec<Entry, MAX_ENTRIES>,
     pool: &mut [u8],
     name_used: &mut usize,
     parent: &[u8],
     name: &[u8],
-) -> Option<(u32, u16, u16)> {
+    parent_idx: i16,
+    depth: u8,
+    kind: EntryKind,
+) -> bool {
     let off = *name_used;
-    let mut c = frn0::BufCursor::new(pool.get_mut(off..)?, MAX_PATH_BYTES);
-    let mut name_off = 0usize;
-    if !parent.is_empty() {
-        c.push(parent);
-        c.push(b"/");
-        name_off = c.pos();
-    }
-    c.push(name);
-    let total = c.finish().filter(|&n| n > 0)?;
+    let Some(dst) = pool.get_mut(off..) else {
+        return false;
+    };
+    let Some(total) =
+        frn0::path::join_prefixed((!parent.is_empty()).then_some(parent), name, dst)
+            .filter(|&n| n > 0)
+    else {
+        return false;
+    };
+    let name_off = total - name.len();
     *name_used = off + total;
-    Some((off as u32, total as u16, name_off as u16))
+    let _ = entries.push(Entry {
+        path_off: off as u32,
+        path_len: total as u16,
+        name_off: name_off as u16,
+        parent_idx,
+        first_child: -1,
+        next_sibling: -1,
+        depth_flags: depth & DEPTH_MASK,
+        kind,
+    });
+    true
 }
 
 /// Safe Shellsort for a contiguous sibling slice (directories first, then
@@ -756,14 +780,12 @@ fn entry_full<'a>(e: &Entry, names: &'a [u8]) -> &'a [u8] {
 
 #[inline(never)]
 fn entry_basename<'a>(e: &Entry, names: &'a [u8]) -> &'a [u8] {
-    let start = e.path_off as usize + e.name_off as usize;
-    let end = e.path_off as usize + e.path_len as usize;
-    &names[start..end]
+    &entry_full(e, names)[e.name_off as usize..]
 }
 
 fn cmp_entries(a: &Entry, b: &Entry, names: &[u8]) -> i32 {
-    let a_dir = a.kind == EntryKind::Dir as u8;
-    let b_dir = b.kind == EntryKind::Dir as u8;
+    let a_dir = a.kind == EntryKind::Dir;
+    let b_dir = b.kind == EntryKind::Dir;
     if a_dir != b_dir {
         return if a_dir { -1 } else { 1 };
     }

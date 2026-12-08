@@ -29,6 +29,7 @@ pub const fn unpack_mouse(packed: u32) -> (u8, u16, u16) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Event {
     // line-field only
     ShiftLeft,
@@ -71,15 +72,16 @@ pub enum Event {
     TreeShrink,
     TreeWiden,
     Mouse(u32),
-    PasteEnd,
     AltH,
     AltO,
     F1,
     CtrlL,
     CtrlR,
     CtrlQ,
-    Resize,
     QuitSignal,
+    // These events need no action after the outer loop has handled them.
+    PasteEnd,
+    Resize,
     None,
 }
 
@@ -644,7 +646,7 @@ impl InputDecoder {
     }
 
     fn interpret_csi(&mut self, params: &[u8], final_b: u8) -> Event {
-        if let Some(rest) = params.strip_prefix(b"<") {
+        if let Some((&b'<', rest)) = params.split_first() {
             return parse_sgr_mouse(rest, final_b);
         }
         let mut p1 = 0u16;

@@ -1,6 +1,6 @@
 [package]
 name = "frn0"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Zero-crate #![no_std] static PIE x86_64 Linux TUI file browser & safe editor"
 license = "MIT"

@@ -107,14 +107,7 @@ pub fn contains_ascii_ci_sse2(haystack: &[u8], needle_lower: &[u8]) -> bool {
 
 #[inline]
 fn eq_ascii_ci_tail(haystack: &[u8], pos: usize, needle_lower: &[u8]) -> bool {
-    let mut k = 1usize;
-    while k < needle_lower.len() {
-        if ascii_lower(haystack[pos + k]) != needle_lower[k] {
-            return false;
-        }
-        k += 1;
-    }
-    true
+    crate::path::eq_ascii_ci(&haystack[pos + 1..pos + needle_lower.len()], &needle_lower[1..])
 }
 
 /// Pure baseline SSE2 newline (`0x0A`) counter using `_mm_cmpeq_epi8`,

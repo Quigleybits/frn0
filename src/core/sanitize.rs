@@ -30,26 +30,7 @@ pub fn utf8_lead_len(b0: u8) -> usize {
 
 #[inline(never)]
 pub fn encode_utf8_buf(ch: char, out: &mut [u8; 4]) -> usize {
-    let cp = ch as u32;
-    if cp < 0x80 {
-        out[0] = cp as u8;
-        1
-    } else if cp < 0x800 {
-        out[0] = 0xC0 | ((cp >> 6) as u8);
-        out[1] = 0x80 | ((cp & 0x3F) as u8);
-        2
-    } else if cp < 0x10000 {
-        out[0] = 0xE0 | ((cp >> 12) as u8);
-        out[1] = 0x80 | (((cp >> 6) & 0x3F) as u8);
-        out[2] = 0x80 | ((cp & 0x3F) as u8);
-        3
-    } else {
-        out[0] = 0xF0 | ((cp >> 18) as u8);
-        out[1] = 0x80 | (((cp >> 12) & 0x3F) as u8);
-        out[2] = 0x80 | (((cp >> 6) & 0x3F) as u8);
-        out[3] = 0x80 | ((cp & 0x3F) as u8);
-        4
-    }
+    ch.encode_utf8(out).len()
 }
 
 pub fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {

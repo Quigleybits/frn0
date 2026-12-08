@@ -7,6 +7,11 @@ pub const MAX_PATH_BYTES: usize = 4095;
 /// components (`//`), embedded NUL bytes, and `.` / `..` components (except
 /// exact `"."` when `allow_dot` is true).
 pub fn validate_rel_path(rel: &[u8], allow_dot: bool) -> bool {
+    valid_components(rel, allow_dot, MAX_PATH_BYTES)
+}
+
+#[inline(never)]
+fn valid_components(rel: &[u8], allow_dot: bool, max_component: usize) -> bool {
     if rel.is_empty() || rel.len() > MAX_PATH_BYTES {
         return false;
     }
@@ -19,7 +24,7 @@ pub fn validate_rel_path(rel: &[u8], allow_dot: bool) -> bool {
         let at_end = i == rel.len();
         if at_end || rel[i] == b'/' {
             let comp = &rel[comp_start..i];
-            if comp.is_empty() || comp == b"." || comp == b".." {
+            if comp.is_empty() || comp.len() > max_component || comp == b"." || comp == b".." {
                 return false;
             }
             if at_end {
@@ -55,17 +60,48 @@ pub fn trim_trailing_slashes(mut p: &[u8]) -> &[u8] {
     p
 }
 
-/// Writes `parent` + `/` + `child` into `out` (at most `MAX_PATH_BYTES` bytes) and returns
-/// the length. A `parent` of exactly `"."` writes `child` alone; an empty `parent` writes `/child`.
+/// Splits a trailing `:N` (1-based base-10 `usize >= 1`) from a non-empty filename prefix.
+/// Rejects empty prefixes, prefixes ending in `/`, empty/non-digit suffixes, `0`, and overflow.
 #[inline(never)]
-pub fn join_path(parent: &[u8], child: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn split_colon_pos(raw: &[u8]) -> Option<(&[u8], usize)> {
+    let mut i = raw.len();
+    while i > 0 {
+        i -= 1;
+        let b = raw[i];
+        if b == b':' {
+            let (prefix, tail) = raw.split_at_checked(i)?;
+            let (_, digits) = tail.split_first()?;
+            if prefix.is_empty() || prefix.last() == Some(&b'/') || digits.is_empty() {
+                return None;
+            }
+            let mut val = 0usize;
+            for &d in digits {
+                val = val.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+            }
+            return (val > 0).then_some((prefix, val));
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    None
+}
+
+/// Writes optional `prefix` (+ `/`) followed by `child` into `out` (at most `MAX_PATH_BYTES`).
+#[inline(never)]
+pub fn join_prefixed(prefix: Option<&[u8]>, child: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut c = crate::BufCursor::new(out, MAX_PATH_BYTES);
-    if parent != b"." {
-        c.push(parent);
-        c.push(b"/");
+    if let Some(p) = prefix {
+        c.push_dir_prefix(p);
     }
     c.push(child);
     c.finish()
+}
+
+/// Writes `parent` + `/` + `child` into `out` (at most `MAX_PATH_BYTES` bytes) and returns
+/// the length. A `parent` of exactly `"."` writes `child` alone; an empty `parent` writes `/child`.
+pub fn join_path(parent: &[u8], child: &[u8], out: &mut [u8]) -> Option<usize> {
+    join_prefixed((parent != b".").then_some(parent), child, out)
 }
 
 /// Absolute path of `rel` under the canonical root `root_abs` (`/` + `rel` for the root directory).
@@ -87,7 +123,7 @@ pub fn split_parent_basename(rel: &[u8]) -> Option<(&[u8], &[u8])> {
 /// Validates a single inline-rename target name (trims trailing `/` like `frn`,
 /// rejects empty, `> 255` bytes, `.`, `..`, embedded `/`, and NUL).
 pub fn validate_single_component(mut raw: &[u8]) -> Option<&[u8]> {
-    while let Some(s) = raw.strip_suffix(b"/") {
+    while let Some((&b'/', s)) = raw.split_last() {
         raw = s;
     }
     if raw.is_empty()
@@ -108,21 +144,9 @@ pub fn validate_single_component(mut raw: &[u8]) -> Option<&[u8]> {
 #[inline(never)]
 pub fn validate_create_rel(raw: &[u8]) -> Option<(&[u8], bool)> {
     let raw = crate::trim_ascii_start(raw);
-    let make_dir = raw.ends_with(b"/");
+    let make_dir = raw.last() == Some(&b'/');
     let rel = if make_dir { &raw[..raw.len() - 1] } else { raw };
-    if !validate_rel_path(rel, false) {
-        return None;
-    }
-    let mut start = 0usize;
-    for (i, &b) in rel.iter().enumerate() {
-        if b == b'/' {
-            if i - start > 255 {
-                return None;
-            }
-            start = i + 1;
-        }
-    }
-    if rel.len() - start > 255 {
+    if !valid_components(rel, false, 255) {
         return None;
     }
     Some((rel, make_dir))
@@ -156,12 +180,12 @@ pub fn expand_user_path(
         return None;
     }
 
-    let (base, tail) = if let Some(after_tilde) = text.strip_prefix(b"~")
+    let (base, tail) = if let Some((&b'~', after_tilde)) = text.split_first()
         && (after_tilde.is_empty() || after_tilde[0] == b'/')
         && let Some(h) = home.filter(|h| !h.is_empty() && !crate::has_byte(h, 0))
     {
         let mut sub = after_tilde;
-        while let Some(s) = sub.strip_prefix(b"/") {
+        while let Some((&b'/', s)) = sub.split_first() {
             sub = s;
         }
         (h, sub)
@@ -235,6 +259,25 @@ pub fn is_trusted_trash_ancestor(uid: u32, euid: u32, mode: u16) -> bool {
     !(shared_w_no_sticky || foreign_owner)
 }
 
+/// Advances past the next nonempty slash-delimited component and returns its start and bytes.
+#[inline(never)]
+pub fn next_path_comp<'a>(s: &'a [u8], pos: &mut usize) -> Option<(usize, &'a [u8])> {
+    let mut i = *pos;
+    while i < s.len() && s[i] == b'/' {
+        i += 1;
+    }
+    if i >= s.len() {
+        *pos = i;
+        return None;
+    }
+    let start = i;
+    while i < s.len() && s[i] != b'/' {
+        i += 1;
+    }
+    *pos = i;
+    Some((start, &s[start..i]))
+}
+
 /// Normalizes an absolute path by collapsing redundant slashes while rejecting `.`, `..`,
 /// NUL bytes, bare `/`, and oversized components/paths.
 #[inline(never)]
@@ -244,18 +287,7 @@ pub fn normalize_abs_no_dots(raw: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     let mut c = crate::BufCursor::new(out, MAX_PATH_BYTES);
     let mut i = 0usize;
-    while i < raw.len() {
-        while i < raw.len() && raw[i] == b'/' {
-            i += 1;
-        }
-        if i >= raw.len() {
-            break;
-        }
-        let start = i;
-        while i < raw.len() && raw[i] != b'/' {
-            i += 1;
-        }
-        let comp = &raw[start..i];
+    while let Some((_, comp)) = next_path_comp(raw, &mut i) {
         if comp == b"." || comp == b".." || comp.len() > 255 {
             return None;
         }
@@ -288,18 +320,7 @@ pub fn resolve_lexical_target(base_dir: &[u8], link_target: &[u8], out: &mut [u8
     };
     for src in sources {
         let mut i = 0usize;
-        while i < src.len() {
-            while i < src.len() && src[i] == b'/' {
-                i += 1;
-            }
-            if i >= src.len() {
-                break;
-            }
-            let start = i;
-            while i < src.len() && src[i] != b'/' {
-                i += 1;
-            }
-            let comp = &src[start..i];
+        while let Some((_, comp)) = next_path_comp(src, &mut i) {
             if comp == b"." {
                 continue;
             }
@@ -337,7 +358,7 @@ pub fn resolve_lexical_target(base_dir: &[u8], link_target: &[u8], out: &mut [u8
 #[inline(never)]
 pub fn is_path_ancestor_or_eq(ancestor: &[u8], candidate: &[u8]) -> bool {
     !ancestor.is_empty()
-        && ((ancestor == b"/" && candidate.starts_with(b"/"))
+        && ((ancestor == b"/" && candidate.first() == Some(&b'/'))
             || strip_path_prefix(candidate, ancestor).is_some())
 }
 
@@ -508,6 +529,7 @@ pub fn is_ld_env_entry(entry: &[u8]) -> bool {
 }
 
 /// ASCII case-insensitive equality (`b_lower` must be lowercase ASCII).
+#[inline(never)]
 pub fn eq_ascii_ci(a: &[u8], b_lower: &[u8]) -> bool {
     a.len() == b_lower.len()
         && a.iter()
@@ -864,5 +886,22 @@ mod tests {
         assert!(!filter_accepts_entry(true, true, b"src", b"src"));
         assert!(filter_accepts_entry(true, false, b"src/main.rs", b"src"));
         assert!(!filter_accepts_entry(true, false, b"src/main.rs", b"xyz"));
+    }
+
+    #[test]
+    fn split_colon_pos_strict_parsing() {
+        assert_eq!(split_colon_pos(b"notes.txt:40"), Some((&b"notes.txt"[..], 40)));
+        assert_eq!(split_colon_pos(b"notes:40:12"), Some((&b"notes:40"[..], 12)));
+        assert_eq!(split_colon_pos(b"dir/:40:12"), Some((&b"dir/:40"[..], 12)));
+        assert_eq!(split_colon_pos(b":40"), None);
+        assert_eq!(split_colon_pos(b"dir/:40"), None);
+        assert_eq!(split_colon_pos(b"notes:0"), None);
+        assert_eq!(split_colon_pos(b"notes:+4"), None);
+        assert_eq!(split_colon_pos(b"notes:-1"), None);
+        assert_eq!(split_colon_pos(b"dir:10/file"), None);
+        assert_eq!(split_colon_pos(b"notes:999999999999999999999999999"), None);
+        assert_eq!(split_colon_pos(b"notes:"), None);
+        assert_eq!(split_colon_pos(b"notes"), None);
+        assert_eq!(split_colon_pos(b""), None);
     }
 }

@@ -24,7 +24,8 @@ use frn0::{copy_trunc, trim_ascii_start};
 
 use crate::edit::{Editor, Preview, PreviewState, SaveErr};
 use crate::safe_fs::{
-    CopyResolveErr, FileId, FsError, InodeId, PendingSwitch, PinnedItem, RootDir, open_path_target,
+    CopyResolveErr, FileId, FsError, InodeId, PendingSwitch, PinnedItem, RootDir, TARGET_DIR_ONLY,
+    open_cli_target, open_path_target, open_target,
 };
 use crate::sys::{
     MmapBytes, MmapVec, OwnedFd, S_IFMT, S_IFREG, STDERR_FD, STDOUT_FD, WlCopyOutcome, run_wl_copy,
@@ -40,8 +41,8 @@ const VERSION_LINE: &[u8] = concat!("frn0 ", env!("CARGO_PKG_VERSION"), "\n").as
 const VERSION_STR: &[u8] = VERSION_LINE.split_at(VERSION_LINE.len() - 1).0;
 const VERSION_COLORED: &[u8] =
     concat!("\x1b[38;2;85;113;134mfrn0\x1b[90m ", env!("CARGO_PKG_VERSION"), "\x1b[0m").as_bytes();
-const HELP_CLI: &[u8] = b"Usage: frn0 [PATH]\n\
-  PATH       Root dir (default: .)\n\
+const HELP_CLI: &[u8] = b"Usage: frn0 [DIR | FILE[:LINE[:COL]]]\n\
+  PATH       Directory or file to edit (default: .)\n\
   --version  Print version\n\
   --help     Print help\n";
 
@@ -68,41 +69,8 @@ const S_STATUS: usize = 9;
 const MAX_TAB_MATCHES: usize = 128;
 const POOL_UI_OFF: usize = SLOTS_N * SLOT_SZ + 16 * 1024;
 
-/// Two-column `frn` F1/Alt-H help text: lines without `\t` are blue section headings.
-const HELP_TEXT: &[u8] = b"\
-Tree or editor\n\
-F1 / Alt-H\tthis help\n\
-Ctrl-L\tedit path bar\n\
-Ctrl-C\tcopy full path\n\
-Alt-O\topen externally\n\
-Ctrl-S\tsave open file\n\
-Ctrl-R\treload tree and clean file\n\
-Ctrl-Left / Right\tfocus tree / edit file\n\
-Alt-- / =\tresize tree (C-S-Left/Right)\n\
-Mouse\tclick, wheel, drag divider/copy\n\
-Ctrl-Q\tquit (prompts if unsaved)\n\
-\n\
-Tree\n\
-Up/Down/PgUp/PgDn\tmove (Up/Left at top selects path bar)\n\
-Right / Left\topen folder or rename file / close or parent\n\
-Enter\ttoggle folder, edit text, or open media/binary\n\
-F2 / Alt-R / S-Right\trename file or folder\n\
-Ctrl-N\tnew file or folder (/ makes folder)\n\
-Delete\tmove selected item to the Trash\n\
-Alt-Up\tparent folder\n\
-type / Bksp / Esc\tflat files-only filter / clear\n\
-\n\
-Edit pane\n\
-arrows / Home / End\tmove cursor\n\
-Ctrl-Left\tback to tree (twice selects open file)\n\
-\n\
-Path bar & name fields\n\
-Tab / Right at end\tcomplete folder / accept hint or select all\n\
-Ctrl-A / W / U\tselect all / delete word / clear\n\
-Enter / Esc\tconfirm / cancel\n\
-\n\
-Safety\n\
-Sandbox\twrites confined to current folder and Trash (no permanent delete)";
+// Two-column `frn` F1/Alt-H help text (generated losslessly from `src/help.txt` at build time).
+include!(concat!(env!("OUT_DIR"), "/help_bpe.rs"));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
@@ -110,11 +78,11 @@ enum Focus {
     Editor,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RightMode {
     Help,
-    Editor(usize),
-    Preview(usize),
+    Editor,
+    Preview,
 }
 
 enum FieldMode {
@@ -162,6 +130,8 @@ const RMODE_EDITOR: u8 = 3;
 #[repr(C)]
 struct App {
     // Hot small fields + ui + root + frame FIRST (offsets < 0x80 -> 1-byte x86 disp8 encoding!).
+    frame: FrameBuf,
+    ui: MmapBytes<UI_ARENA_CAP>,
     focus: Focus,
     mouse_mode: u8,
     last_rmode: u8,
@@ -177,9 +147,8 @@ struct App {
     last_text_h: u16,
     sel_anchor: u32,
     sel_end: u32,
-    ui: MmapBytes<UI_ARENA_CAP>,
-    frame: FrameBuf,
     root: RootDir,
+    tree: Tree,
     status: &'static [u8],
     status_prefix: &'static [u8],
     sel_down: u64,
@@ -194,25 +163,33 @@ struct App {
     pending_switch: Option<PendingSwitch>,
     pending_delete: Option<PendingDelete>,
     pending_file_id: FileId,
-    tree: Tree,
     preview: Preview,
     editor: Editor,
-    tab_slots: MmapVec<Entry>,
+    tab_slots: MmapVec<Entry, MAX_TAB_MATCHES>,
 }
 
 impl App {
-    #[inline(never)]
     fn new(
-        root: RootDir,
-        root_arg: &[u8],
+        mut ui: MmapBytes<UI_ARENA_CAP>,
+        pending: PendingSwitch,
+        fid: &FileId,
+        pos: (usize, usize),
         home: Option<&[u8]>,
         xdg_data_home: Option<&[u8]>,
     ) -> Self {
-        let mut ui = MmapBytes::<UI_ARENA_CAP>::alloc();
+        let PendingSwitch {
+            root,
+            canon_len,
+            file_fd,
+            file_off,
+            file_total,
+            ..
+        } = pending;
+        copy_slot_within(&mut ui, S_TARGET, S_ROOT, canon_len);
         let mut lens = [0usize; SLOTS_N];
+        lens[S_ROOT] = canon_len;
         {
             let (slots, _) = ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
-            lens[S_ROOT] = resolve_root_or_fallback(&root, &mut slots[S_ROOT], root_arg);
             if let Some(h) = home.filter(|h| !h.is_empty() && h.len() <= MAX_PATH_BYTES) {
                 lens[S_HOME] = copy_trunc(&mut slots[S_HOME], h);
             }
@@ -220,7 +197,7 @@ impl App {
                 lens[S_TRASH] = tlen;
             }
         }
-        let mut tab_slots = MmapVec::with_capacity(MAX_TAB_MATCHES);
+        let mut tab_slots = MmapVec::new();
         while !tab_slots.is_full() {
             let _ = tab_slots.push(Entry::ZERO);
         }
@@ -262,10 +239,19 @@ impl App {
             frame: FrameBuf::new(),
             tab_slots,
         };
-        if let Err(e) = app.tree.load_root(&app.root) {
-            app.set_err(e);
+        app.finish_root_load(false, file_off, file_total, 0);
+        if let Some(fd) = file_fd {
+            let leaf = slot_sub(&app.ui, S_TARGET, file_off, file_total);
+            match app.editor.load_or_validate_fd(&app.root, leaf, &fd, fid, true) {
+                Ok(()) => {
+                    if pos.0 > 0 {
+                        app.editor.goto_line_col(pos.0, pos.1);
+                    }
+                    app.focus_editor(true);
+                }
+                Err(msg) => app.set_status(msg, SGR_RED),
+            }
         }
-        app.refresh_preview();
         app
     }
 
@@ -384,11 +370,7 @@ impl App {
     }
 
     #[inline(never)]
-    fn open_selected_in_editor(&mut self) {
-        let Some(idx) = self.tree.selected_entry_idx() else {
-            return;
-        };
-        let kind = self.tree.entry(idx).kind();
+    fn open_entry_in_editor(&mut self, idx: usize, kind: EntryKind) {
         if kind != EntryKind::File {
             let msg = match kind {
                 EntryKind::Symlink => FsError::SymlinkBlocked.short_msg(),
@@ -519,9 +501,9 @@ impl App {
     }
 
     /// Lists matching subdirectories for the path bar into `tab_slots` and `scratch[16K..]`,
-    /// returning `(base_len, partial_len, match_count)`.
+    /// returning `(base_len, match_count)` (or `(0, 0)` on failed path expansion).
     #[inline(never)]
-    fn complete_subdirs(&mut self) -> Option<(usize, usize, usize)> {
+    fn complete_subdirs(&mut self) -> (usize, usize) {
         let root_len = self.lens[S_ROOT];
         let home_len = self.lens[S_HOME];
         let flen = self.field.len;
@@ -533,7 +515,10 @@ impl App {
             copy_trunc(tmp1, &root[..root_len])
         } else {
             let h = (home_len > 0).then_some(&home[..home_len]);
-            expand_user_path(&text[..base_len], &root[..root_len], h, tmp1)?
+            let Some(n) = expand_user_path(&text[..base_len], &root[..root_len], h, tmp1) else {
+                return (0, 0);
+            };
+            n
         };
         let (dents, pool) = scratch.split_at_mut(16 * 1024);
         let count = list_subdirs_matching(
@@ -543,7 +528,7 @@ impl App {
             pool,
             self.tab_slots.as_mut_slice(),
         );
-        Some((base_len, flen - base_len, count))
+        (base_len, count)
     }
 
     #[inline(never)]
@@ -559,10 +544,9 @@ impl App {
         if !self.field.at_end() || self.field.selection().is_some() || self.field.len == 0 {
             return;
         }
-        let Some((base_len, partial_len, found)) = self.complete_subdirs() else {
-            return;
-        };
-        if partial_len == 0 || found == 0 {
+        let (base_len, found) = self.complete_subdirs();
+        let partial_len = self.field.len - base_len;
+        if found == 0 || partial_len == 0 {
             return;
         }
         let first_len = self.tab_name(0).len();
@@ -613,12 +597,11 @@ impl App {
             self.tab_idx = (self.tab_idx + 1) % self.tab_count;
             (self.lens[S_TAB], self.tab_idx, 0usize, false, false)
         } else {
-            let Some((base_len, partial_len, count)) = self.complete_subdirs() else {
-                return;
-            };
+            let (base_len, count) = self.complete_subdirs();
             if count == 0 {
                 return;
             }
+            let partial_len = self.field.len - base_len;
             if count == 1 {
                 (base_len, 0, 0, true, true)
             } else {
@@ -626,14 +609,10 @@ impl App {
                 let mut common = first.len();
                 for i in 1..count {
                     let other = self.tab_name(i);
-                    let lim = common.min(other.len());
-                    let mut k = 0usize;
-                    while k < lim
-                        && frn0::simd::ascii_lower(first[k]) == frn0::simd::ascii_lower(other[k])
-                    {
-                        k += 1;
-                    }
-                    common = frn0::floor_char_boundary(first, k);
+                    common = frn0::floor_char_boundary(
+                        first,
+                        frn0::common_ascii_ci(&first[..common], other),
+                    );
                 }
                 if common > partial_len {
                     (base_len, 0, common, false, true)
@@ -768,7 +747,31 @@ impl App {
         self.close_field();
         self.tree.clear_filter(&self.root);
         self.tree.reset();
-        let root_err = self.tree.load_root(&self.root).err();
+        self.finish_root_load(want_editor, file_off, file_total, select_child_len);
+        true
+    }
+
+    #[inline(never)]
+    fn finish_root_load(
+        &mut self,
+        want_editor: bool,
+        file_off: usize,
+        file_total: usize,
+        select_child_len: usize,
+    ) {
+        let pin = (file_off > 0 && file_off < file_total)
+            .then(|| slot_sub(&self.ui, S_TARGET, file_off, file_total));
+        let root_err = self.tree.load_root(&self.root, pin).err();
+        if let Some(leaf) = pin {
+            if !self.tree.select_rel_path(&self.root, leaf) {
+                self.tree.root_selected = true;
+                self.preview.load(&self.root, leaf, EntryKind::File);
+            }
+        } else if select_child_len > 0 {
+            let _ = self
+                .tree
+                .select_rel_path(&self.root, slot_slice(&self.ui, S_TMP2, select_child_len));
+        }
         if want_editor {
             self.focus_editor(true);
         } else {
@@ -778,18 +781,7 @@ impl App {
         if let Some(e) = root_err {
             self.set_err(e);
         }
-
-        if file_off > 0 && file_off < file_total {
-            let _ = self
-                .tree
-                .select_rel_path(&self.root, slot_sub(&self.ui, S_TARGET, file_off, file_total));
-        } else if select_child_len > 0 {
-            let _ = self
-                .tree
-                .select_rel_path(&self.root, slot_slice(&self.ui, S_TMP2, select_child_len));
-        }
         self.refresh_preview();
-        true
     }
 
     #[inline(never)]
@@ -798,39 +790,30 @@ impl App {
         if root_len <= 1 {
             return;
         }
-        let (parent_len, child_len) = {
+        let mut fid = FileId::zeroed();
+        let mut dummy_pos = (0, 0);
+        let (mut pending, child_len) = {
             let (slots, _) = self.ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
-            let [root, _, _, _, _, _, tmp1, tmp2, ..] = slots;
+            let [root, _, _, _, target, _, _, tmp2, ..] = slots;
             let cur = &root[..root_len];
             let cut = last_slash_plus_one(cur);
             if cut == 0 {
                 return;
             }
             let parent_end = if cut == 1 { 1 } else { cut - 1 };
-            (copy_trunc(tmp1, &cur[..parent_end]), copy_trunc(tmp2, &cur[cut..]))
-        };
-        let parent_root = match RootDir::open(slot_slice(&self.ui, S_TMP1, parent_len)) {
-            Ok(r) => r,
-            Err(e) => {
-                self.set_path_err(e);
-                return;
+            let child_len = copy_trunc(tmp2, &cur[cut..]);
+            match open_target(&cur[..parent_end], TARGET_DIR_ONLY, target, &mut fid, &mut dummy_pos)
+            {
+                Ok(p) => (p, child_len),
+                Err(e) => {
+                    self.set_path_err(e);
+                    return;
+                }
             }
         };
-        let canon_len = {
-            let (slots, _) = self.ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
-            let [_, _, _, _, target, _, tmp1, ..] = slots;
-            resolve_root_or_fallback(&parent_root, target, &tmp1.as_slice()[..parent_len])
-        };
-        self.lens[S_TARGET] = canon_len;
-
-        self.begin_switch_root(PendingSwitch {
-            root: parent_root,
-            canon_len,
-            file_fd: None,
-            file_off: 0,
-            file_total: canon_len,
-            select_child_len: child_len,
-        });
+        pending.select_child_len = child_len;
+        self.lens[S_TARGET] = pending.canon_len;
+        self.begin_switch_root(pending);
     }
 
     // -------------------------------------------------------------------------
@@ -1041,7 +1024,7 @@ impl App {
     fn focus_or_open_right(&mut self) {
         if let Some(idx) = self.tree.selected_entry_idx() {
             if self.tree.entry(idx).kind() == EntryKind::File {
-                self.open_selected_in_editor();
+                self.open_entry_in_editor(idx, EntryKind::File);
                 return;
             }
         }
@@ -1423,7 +1406,6 @@ impl App {
                         }
                     }
                 } else if col > tree_w && right_w > 0 {
-                    let mut dummy = 0usize;
                     let (target, max): (&mut usize, usize) = match self.last_rmode {
                         RMODE_HELP => (self.help_top.get_or_insert(0), HELP_LINES - 1),
                         RMODE_EDITOR => {
@@ -1435,7 +1417,7 @@ impl App {
                             if let PreviewState::Text { line_count, .. } = self.preview.state {
                                 (&mut self.preview.scroll_line, line_count.saturating_sub(1))
                             } else {
-                                (&mut dummy, 0)
+                                return;
                             }
                         }
                         _ => return,
@@ -1457,7 +1439,7 @@ impl App {
         if !is_mouse || self.prompt.is_some() {
             self.clear_mouse_state();
         }
-        if ev == Event::Resize || ev == Event::None || ev == Event::PasteEnd {
+        if matches!(ev, Event::Resize | Event::None | Event::PasteEnd) {
             return false;
         }
 
@@ -1769,7 +1751,7 @@ impl App {
                                 return;
                             }
                         }
-                        self.open_selected_in_editor();
+                        self.open_entry_in_editor(idx, kind);
                     }
                 }
             }
@@ -1809,7 +1791,7 @@ impl App {
         match self.editor.handle_key(ev, view_rows.max(1) as isize) {
             Ok(true) => self.clear_status(),
             Ok(false) => {}
-            Err(msg) => self.set_status(msg, SGR_RED),
+            Err(()) => self.set_status(b"editor buffer full (1 MiB)", SGR_RED),
         }
     }
 
@@ -1858,14 +1840,14 @@ impl App {
             (RightMode::Help, RMODE_HELP, 0usize)
         } else if show_editor {
             let gw = compute_gutter_width(self.editor.line_count());
-            (RightMode::Editor(gw), RMODE_EDITOR, gw)
+            (RightMode::Editor, RMODE_EDITOR, gw)
         } else {
             match self.preview.state {
                 PreviewState::Text { line_count, .. } => {
                     let gw = compute_gutter_width(line_count);
-                    (RightMode::Preview(gw), RMODE_PREVIEW_TEXT, gw)
+                    (RightMode::Preview, RMODE_PREVIEW_TEXT, gw)
                 }
-                _ => (RightMode::Preview(0), RMODE_OTHER, 0),
+                _ => (RightMode::Preview, RMODE_OTHER, 0),
             }
         };
         let text_x = if gw_val > 1 && gw_val <= right_w { gw_val } else { 0 };
@@ -1877,26 +1859,29 @@ impl App {
         self.last_rmode = if right_w > 0 && text_h > 0 { rmode } else { RMODE_OTHER };
 
         self.tree.ensure_scroll(tree_h);
-        if let RightMode::Editor(gw) = mode {
-            if self.focus == Focus::Editor && !self.editor_detached {
-                self.editor.ensure_cursor_visible(text_h, right_w.saturating_sub(gw));
-            }
+        if mode == RightMode::Editor && self.focus == Focus::Editor && !self.editor_detached {
+            self.editor.ensure_cursor_visible(text_h, right_w.saturating_sub(gw_val));
         }
 
         self.frame.begin_frame();
         self.render_top_bar(total_cols);
 
         let (skip_buf, skip_n) = match mode {
-            RightMode::Editor(_) => (self.editor.text(), self.editor.state.scroll_line),
-            RightMode::Preview(_) => (self.preview.text(), self.preview.scroll_line),
+            RightMode::Editor => (self.editor.text(), self.editor.state.scroll_line),
+            RightMode::Preview => (self.preview.text(), self.preview.scroll_line),
             RightMode::Help => (b"".as_slice(), 0),
         };
         let mut text_off = skip_lines(skip_buf, skip_n);
-        let cur_line = matches!(mode, RightMode::Editor(_)).then(|| self.editor.cursor_line_col().0);
+        let cur_line = (mode == RightMode::Editor).then(|| self.editor.cursor_line_col().0);
         let mut preview_last = 0usize;
 
+        if mode == RightMode::Help {
+            let (slots, _) = self.ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
+            decode_help(&mut slots[S_TMP1]);
+        }
+
         for r in 0..body_h {
-            self.frame.move_to((r + 2) as u16, 1);
+            self.frame.move_to_row((r + 2) as u16);
             if prompt_active && r + 1 == body_h {
                 self.render_prompt_row(total_cols);
                 continue;
@@ -1913,19 +1898,19 @@ impl App {
                 if r < text_h {
                     match mode {
                         RightMode::Help => self.render_help_row(r, right_w),
-                        RightMode::Editor(gw) => {
+                        RightMode::Editor => {
+                            let line_idx = self.editor.state.scroll_line + r;
                             text_off = self.render_text_row(
                                 true,
-                                self.editor.state.scroll_line + r,
+                                line_idx,
                                 text_off,
-                                gw,
-                                right_w,
-                                cur_line,
+                                text_x,
+                                cur_line == Some(line_idx),
                             );
                         }
-                        RightMode::Preview(gw) => {
+                        RightMode::Preview => {
                             let before = text_off;
-                            text_off = self.render_preview_row(r, text_off, gw, right_w);
+                            text_off = self.render_preview_row(r, text_off, text_x, right_w);
                             if matches!(self.preview.state, PreviewState::Text { .. })
                                 && before < self.preview.text().len()
                             {
@@ -1943,7 +1928,7 @@ impl App {
 
     #[inline(never)]
     fn render_top_bar(&mut self, total_cols: usize) {
-        self.frame.move_to(1, 1);
+        // `begin_frame` has just homed the cursor to row 1, column 1.
         let ver_w = VERSION_STR.len().min(total_cols);
         let path_w = total_cols.saturating_sub(ver_w + 1);
 
@@ -2010,7 +1995,7 @@ impl App {
 
         self.frame.start_seg(tree_w);
         if self.tree.filter_len == 0 {
-            self.frame.seg_spaces((e.depth as usize) * 2);
+            self.frame.seg_spaces((e.depth() as usize) * 2);
         }
         if is_dir {
             self.frame.put_sgr(
@@ -2080,10 +2065,10 @@ impl App {
         is_editor: bool,
         line_idx: usize,
         offset: usize,
-        gutter_w: usize,
-        right_w: usize,
-        cur_line: Option<usize>,
+        visible_gutter: usize,
+        is_current: bool,
     ) -> usize {
+        let right_w = usize::from(self.last_right_w);
         let buf = pane_text(&self.editor, &self.preview, is_editor);
         let at_eof = if is_editor {
             offset > buf.len() || (offset == buf.len() && line_idx > 0 && buf.last() != Some(&b'\n'))
@@ -2099,17 +2084,16 @@ impl App {
         let slice = buf.get(offset..send).unwrap_or(b"");
 
         self.frame.start_seg(right_w);
-        if gutter_w > 1 && gutter_w <= right_w {
-            let is_cur = is_editor && cur_line == Some(line_idx);
-            if !is_cur {
+        if visible_gutter != 0 {
+            if !is_current {
                 self.frame.sgr(SGR_DIM);
             }
-            self.frame.push_u64_right((line_idx + 1) as u64, gutter_w - 1);
+            self.frame.push_u64_right((line_idx + 1) as u64, visible_gutter - 1);
             self.frame.push_byte(b' ');
-            if !is_cur {
+            if !is_current {
                 self.frame.sgr(SGR_RESET);
             }
-            self.frame.seg_advance(gutter_w);
+            self.frame.seg_advance(visible_gutter);
         }
 
         let scroll_x = if is_editor { self.editor.state.scroll_x } else { 0 };
@@ -2127,7 +2111,7 @@ impl App {
         };
         let cur_rel = if sel_a < sel_b {
             usize::MAX
-        } else if is_editor && self.focus == Focus::Editor && cur_line == Some(line_idx) {
+        } else if is_current && self.focus == Focus::Editor {
             self.editor.state.cursor.saturating_sub(offset).min(slice.len())
         } else {
             usize::MAX
@@ -2138,15 +2122,14 @@ impl App {
     }
 
     #[inline(never)]
-    fn render_preview_row(&mut self, row: usize, text_off: usize, gw: usize, right_w: usize) -> usize {
+    fn render_preview_row(&mut self, row: usize, text_off: usize, visible_gutter: usize, right_w: usize) -> usize {
         if matches!(self.preview.state, PreviewState::Text { .. }) {
             return self.render_text_row(
                 false,
                 self.preview.scroll_line + row,
                 text_off,
-                gw,
-                right_w,
-                None,
+                visible_gutter,
+                false,
             );
         }
         self.frame.start_seg(right_w);
@@ -2183,7 +2166,8 @@ impl App {
         self.help_top = Some(top);
 
         self.frame.start_seg(right_w);
-        if let Some(rest) = HELP_TEXT.get(skip_lines(HELP_TEXT, top + row)..) {
+        let help = slot_slice(&self.ui, S_TMP1, HELP_LEN);
+        if let Some(rest) = help.get(skip_lines(help, top + row)..) {
             let line = &rest[..line_end(rest, 0)];
             let mut tab = 0usize;
             while tab < line.len() && line[tab] != b'\t' {
@@ -2239,7 +2223,7 @@ impl App {
                     b"keys: F1, Alt-H, Esc or Shift-Right closes, Up or Down scrolls",
                 );
             }
-            RightMode::Editor(_) => {
+            RightMode::Editor => {
                 let (line, col) = self.editor.cursor_line_col();
                 let is_crlf = self.editor.line_ending() == LineEnding::Crlf;
                 let loc_w = 11
@@ -2265,7 +2249,7 @@ impl App {
                 }
                 self.frame.sgr(SGR_RESET);
             }
-            RightMode::Preview(_) => {
+            RightMode::Preview => {
                 if self.preview.has_file() {
                     let name_cap = right_w.saturating_sub(msg_w);
                     self.frame.put_sgr_capped(0, self.preview.filename(), name_cap);
@@ -2341,23 +2325,22 @@ fn pane_text<'a>(editor: &'a Editor, preview: &'a Preview, is_editor: bool) -> &
 }
 
 #[inline(never)]
-fn resolve_root_or_fallback(root: &RootDir, dst: &mut [u8], fallback: &[u8]) -> usize {
-    let lim = &mut dst[..MAX_PATH_BYTES];
-    match root.resolve_abs_path(lim) {
-        Ok(n) => n,
-        Err(_) => copy_trunc(lim, fallback),
-    }
-}
-
-#[inline(never)]
 fn slot_slice(ui: &MmapBytes<UI_ARENA_CAP>, slot: usize, len: usize) -> &[u8] {
     slot_sub(ui, slot, 0, len)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn bad_arena_view() -> ! {
+    panic!()
 }
 
 #[inline(never)]
 fn slot_sub(ui: &MmapBytes<UI_ARENA_CAP>, slot: usize, start: usize, end: usize) -> &[u8] {
     let base = slot * SLOT_SZ;
-    &ui.as_slice()[base + start..base + end]
+    ui.as_slice()
+        .get(base + start..base + end)
+        .unwrap_or_else(|| bad_arena_view())
 }
 
 #[inline(never)]
@@ -2409,7 +2392,7 @@ fn frn_file_color(name: &[u8], is_dir: bool) -> u8 {
     if is_dir {
         return SGR_BLUE;
     }
-    if name.starts_with(b".") {
+    if name.first() == Some(&b'.') {
         return SGR_DIM;
     }
     frn0::path::ext_tag(name, EXTS).unwrap_or(0)
@@ -2426,19 +2409,29 @@ fn utf8_tail_slice(s: &[u8], max_bytes: usize) -> &[u8] {
     &s[start..]
 }
 
-const fn count_lines(buf: &[u8]) -> usize {
-    let mut n = 1usize;
-    let mut i = 0usize;
-    while i < buf.len() {
-        if buf[i] == b'\n' {
-            n += 1;
-        }
-        i += 1;
+#[inline(never)]
+fn decode_help(out: &mut [u8]) {
+    let mut used = 0usize;
+    for &t in HELP_STREAM {
+        expand_help(t, out, &mut used);
     }
-    n
+    if used != HELP_LEN {
+        bad_arena_view();
+    }
 }
 
-const HELP_LINES: usize = count_lines(HELP_TEXT);
+#[inline(never)]
+fn expand_help(t: u8, out: &mut [u8], used: &mut usize) {
+    if t < 128 {
+        if *used < out.len() {
+            out[*used] = t;
+            *used += 1;
+        }
+    } else if let Some(&[a, b]) = HELP_PAIRS.get(usize::from(t - 128)) {
+        expand_help(a, out, used);
+        expand_help(b, out, used);
+    }
+}
 
 #[inline(never)]
 fn skip_lines(buf: &[u8], mut skip: usize) -> usize {
@@ -2471,13 +2464,20 @@ pub fn run_main(
         root_arg = a1;
     }
 
-    let root = match RootDir::open(root_arg) {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = write_all(STDERR_FD, b"frn0: ");
-            let _ = write_all(STDERR_FD, e.short_msg());
-            let _ = write_all(STDERR_FD, b"\n");
-            return 1;
+    let mut ui = MmapBytes::<UI_ARENA_CAP>::alloc();
+    let mut fid = FileId::zeroed();
+    let mut pos = (0usize, 0usize);
+    let pending = {
+        let (slots, _) = ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
+        match open_cli_target(root_arg, &mut slots[S_TARGET], &mut fid, &mut pos) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = write_all(STDERR_FD, b"frn0: ");
+                let _ = write_all(STDERR_FD, e.short_msg());
+                let _ = write_all(STDERR_FD, b"\n");
+                core::mem::forget(ui);
+                return 1;
+            }
         }
     };
 
@@ -2485,11 +2485,12 @@ pub fn run_main(
         Ok(t) => t,
         Err(_) => {
             let _ = write_all(STDERR_FD, b"frn0: stdin is not a terminal\n");
+            core::mem::forget((ui, pending));
             return 1;
         }
     };
 
-    let mut app = App::new(root, root_arg, home, xdg_data_home);
+    let mut app = App::new(ui, pending, &fid, pos, home, xdg_data_home);
     let mut input = InputReader::new();
     app.render(term.cols, term.rows);
 

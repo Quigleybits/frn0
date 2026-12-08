@@ -100,16 +100,23 @@ impl<'a> BufCursor<'a> {
         if self.failed {
             return;
         }
-        let Some((dst, _)) = self
-            .buf
-            .get_mut(self.pos..)
-            .and_then(|rest| rest.split_at_mut_checked(src.len()))
-        else {
+        let Some(end) = self.pos.checked_add(src.len()) else {
+            self.failed = true;
+            return;
+        };
+        let Some(dst) = self.buf.get_mut(self.pos..end) else {
             self.failed = true;
             return;
         };
         dst.copy_from_slice(src);
-        self.pos += src.len();
+        self.pos = end;
+    }
+
+    /// Writes a directory prefix, including the trailing separator.
+    #[inline(never)]
+    pub fn push_dir_prefix(&mut self, dir: &[u8]) {
+        self.push(dir);
+        self.push(b"/");
     }
 
     #[inline]
@@ -139,14 +146,20 @@ pub fn has_byte(s: &[u8], target: u8) -> bool {
     false
 }
 
-/// ASCII case-insensitive prefix test (leaves non-ASCII UTF-8 bytes exact).
+/// Length of the longest two-sided ASCII case-insensitive common prefix of `a` and `b`.
 #[inline(never)]
+pub fn common_ascii_ci(a: &[u8], b: &[u8]) -> usize {
+    let lim = a.len().min(b.len());
+    let mut k = 0usize;
+    while k < lim && simd::ascii_lower(a[k]) == simd::ascii_lower(b[k]) {
+        k += 1;
+    }
+    k
+}
+
+/// ASCII case-insensitive prefix test (leaves non-ASCII UTF-8 bytes exact).
 pub fn starts_with_ascii_ci(haystack: &[u8], prefix: &[u8]) -> bool {
-    haystack.len() >= prefix.len()
-        && haystack[..prefix.len()]
-            .iter()
-            .zip(prefix.iter())
-            .all(|(&a, &b)| simd::ascii_lower(a) == simd::ascii_lower(b))
+    common_ascii_ci(haystack, prefix) == prefix.len()
 }
 
 /// Largest `n <= cut` at which `s[..n]` ends on a UTF-8 char boundary.
@@ -253,11 +266,14 @@ pub fn sanitize_detail_bytes(raw: &[u8], out: &mut [u8]) -> usize {
 #[inline(never)]
 pub fn format_trash_unverified_prefix(slot: &[u8], out: &mut [u8]) -> usize {
     const HEAD: &[u8] = b"delete unverified (check Trash: ";
-    if slot.is_empty() || out.len() <= HEAD.len() {
+    let Some((head, tail)) = out.split_at_mut_checked(HEAD.len()) else {
+        return 0;
+    };
+    if slot.is_empty() || tail.is_empty() {
         return 0;
     }
-    out[..HEAD.len()].copy_from_slice(HEAD);
-    let n = sanitize_detail_bytes(slot, &mut out[HEAD.len()..]);
+    copy_trunc(head, HEAD);
+    let n = sanitize_detail_bytes(slot, tail);
     if n == 0 {
         0
     } else {
@@ -389,15 +405,17 @@ pub fn is_posix_acl_xattr(name: &[u8]) -> bool {
 /// Yields the next non-empty NUL-terminated slice from a `flistxattr` buffer.
 #[inline(never)]
 pub fn next_cstr<'a>(list: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    while *pos < list.len() {
-        let start = *pos;
-        let mut i = start;
-        while i < list.len() && list[i] != 0 {
-            i += 1;
+    while let Some(rest) = list.get(*pos..) {
+        if rest.is_empty() {
+            break;
         }
-        *pos = if i < list.len() { i + 1 } else { list.len() };
-        if i < list.len() && i > start {
-            return Some(&list[start..i]);
+        let Some(len) = rest.iter().position(|&b| b == 0) else {
+            *pos = list.len();
+            break;
+        };
+        *pos += len + 1;
+        if len > 0 {
+            return Some(&rest[..len]);
         }
     }
     None

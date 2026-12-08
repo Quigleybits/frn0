@@ -9,23 +9,36 @@ DIST_DIR="${FRN0_DIST_DIR:-$FRN0_DIR/dist}"
 mkdir -p "$DIST_DIR"
 
 BASE_RUSTFLAGS="-C llvm-args=-enable-machine-outliner -C llvm-args=-inline-threshold=10 -C llvm-args=-min-jump-table-entries=16"
+LINKER_FLAG=""
+case "${FRN0_LINKER:-}" in
+    ""|lld) ;;
+    bfd) LINKER_FLAG="-C link-arg=-fuse-ld=bfd" ;;
+    *)
+        echo "ERROR: unsupported FRN0_LINKER='${FRN0_LINKER}' (expected 'lld' or 'bfd')" >&2
+        exit 2
+        ;;
+esac
+
 if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
     _sep=$'\x1f'
     _base_enc="-C${_sep}llvm-args=-enable-machine-outliner${_sep}-C${_sep}llvm-args=-inline-threshold=10${_sep}-C${_sep}llvm-args=-min-jump-table-entries=16"
+    if [[ -n "$LINKER_FLAG" ]]; then
+        _base_enc="${_base_enc}${_sep}-C${_sep}link-arg=-fuse-ld=bfd"
+    fi
     export CARGO_ENCODED_RUSTFLAGS="${_base_enc}${_sep}${CARGO_ENCODED_RUSTFLAGS}"
     unset RUSTFLAGS
 elif [[ -n "${RUSTFLAGS:-}" ]]; then
-    export RUSTFLAGS="$BASE_RUSTFLAGS $RUSTFLAGS"
+    export RUSTFLAGS="$BASE_RUSTFLAGS ${LINKER_FLAG:+$LINKER_FLAG }$RUSTFLAGS"
 else
-    export RUSTFLAGS="$BASE_RUSTFLAGS"
+    export RUSTFLAGS="$BASE_RUSTFLAGS${LINKER_FLAG:+ $LINKER_FLAG}"
 fi
 
-LOCKED_ARGS=()
-if [[ -f "$FRN0_DIR/Cargo.lock" ]]; then
-    LOCKED_ARGS+=(--locked)
+if [[ ! -f "$FRN0_DIR/Cargo.lock" ]]; then
+    echo "ERROR: missing required lockfile $FRN0_DIR/Cargo.lock" >&2
+    exit 1
 fi
 
-cargo build --manifest-path "$FRN0_DIR/Cargo.toml" "${LOCKED_ARGS[@]}" --release --config 'profile.release.strip=false' --target x86_64-unknown-linux-gnu
+cargo build --manifest-path "$FRN0_DIR/Cargo.toml" --locked --release --config 'profile.release.strip=false' --target x86_64-unknown-linux-gnu
 
 BIN_UNSTRIPPED="$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/frn0"
 BIN_DST="$DIST_DIR/frn0"
@@ -54,6 +67,11 @@ strip --strip-all --strip-section-headers -R .comment -R '.note*' -R .eh_frame -
 chmod 755 "$BIN_DST"
 
 SIZE="$(stat -c%s "$BIN_DST")"
+MAX_BYTES=100000
+if (( SIZE >= MAX_BYTES )); then
+    echo "ERROR: $BIN_DST size $SIZE bytes is >= $MAX_BYTES bytes!" >&2
+    exit 1
+fi
 echo "=== frn0 build complete ==="
 echo "Binary : $BIN_DST"
 echo "Size   : $SIZE bytes ($(( (SIZE + 1023) / 1024 )) KiB)"

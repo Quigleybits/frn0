@@ -1,0 +1,33 @@
+Tree or editor
+F1 / Alt-H	this help
+Ctrl-L	edit path bar
+Ctrl-C	copy full path
+Alt-O	open externally
+Ctrl-S	save open file
+Ctrl-R	reload tree and clean file
+Ctrl-Left / Right	focus tree / edit file
+Alt-- / =	resize tree (C-S-Left/Right)
+Mouse	click, wheel, drag divider/copy
+Ctrl-Q	quit (prompts if unsaved)
+
+Tree
+Up/Down/PgUp/PgDn	move (Up/Left at top selects path bar)
+Right / Left	open folder or rename file / close or parent
+Enter	toggle folder, edit text, or open media/binary
+F2 / Alt-R / S-Right	rename file or folder
+Ctrl-N	new file or folder (/ makes folder)
+Delete	move selected item to the Trash
+Alt-Up	parent folder
+type / Bksp / Esc	flat files-only filter / clear
+
+Edit pane
+arrows / Home / End	move cursor
+Ctrl-Left	back to tree (twice selects open file)
+
+Path bar & name fields
+Tab / Right at end	complete folder / accept hint or select all
+Ctrl-A / W / U	select all / delete word / clear
+Enter / Esc	confirm / cancel
+
+Safety
+Sandbox	writes confined to current folder and Trash (no permanent delete)

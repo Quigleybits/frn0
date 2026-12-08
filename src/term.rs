@@ -58,8 +58,7 @@ impl Drop for Terminal {
 pub struct FrameBuf {
     arena: MmapBytes<FRAME_CAP>,
     len: usize,
-    seg_col: usize,
-    seg_lim: usize,
+    remaining_cols: usize,
     write_err: bool,
 }
 
@@ -68,8 +67,7 @@ impl FrameBuf {
         Self {
             arena: MmapBytes::alloc(),
             len: 0,
-            seg_col: 0,
-            seg_lim: 0,
+            remaining_cols: 0,
             write_err: false,
         }
     }
@@ -77,7 +75,12 @@ impl FrameBuf {
     #[inline(never)]
     fn flush(&mut self) {
         if self.len > 0 && !self.write_err {
-            if write_all(display_tty_fd(), &self.arena.as_slice()[..self.len]).is_err() {
+            let slice = self
+                .arena
+                .as_slice()
+                .get(..self.len)
+                .unwrap_or_else(|| crate::bad_arena_view());
+            if write_all(display_tty_fd(), slice).is_err() {
                 self.write_err = true;
             }
         }
@@ -147,12 +150,11 @@ impl FrameBuf {
     }
 
     pub fn start_seg(&mut self, limit: usize) {
-        self.seg_col = 0;
-        self.seg_lim = limit;
+        self.remaining_cols = limit;
     }
 
     pub fn seg_advance(&mut self, cols: usize) {
-        self.seg_col = (self.seg_col + cols).min(self.seg_lim);
+        self.remaining_cols = self.remaining_cols.saturating_sub(cols);
     }
 
     #[inline(never)]
@@ -184,10 +186,10 @@ impl FrameBuf {
         sel_a: usize,
         sel_b: usize,
     ) {
-        if self.seg_col >= self.seg_lim || self.write_err {
+        if self.remaining_cols == 0 || self.write_err {
             return;
         }
-        let max_cols = self.seg_lim - self.seg_col;
+        let max_cols = self.remaining_cols;
         let mut last = 0u8;
         let written =
             visit_line_window_sel(line, scroll_x, max_cols, cursor_rel, sel_a, sel_b, |chunk, st| {
@@ -196,11 +198,11 @@ impl FrameBuf {
         if last != 0 {
             self.sgr(if last == LINE_STYLE_SEL { 27 } else { SGR_RESET });
         }
-        self.seg_col += written;
+        self.remaining_cols -= written;
     }
 
     pub fn seg_remaining(&self) -> usize {
-        self.seg_lim.saturating_sub(self.seg_col)
+        self.remaining_cols
     }
 
     #[inline(never)]
@@ -236,10 +238,11 @@ impl FrameBuf {
         if code != 0 {
             self.sgr(code);
         }
-        let orig = self.seg_lim;
-        self.seg_lim = self.seg_col.saturating_add(max_cols).min(orig);
+        let available = self.remaining_cols.min(max_cols);
+        let reserved = self.remaining_cols - available;
+        self.remaining_cols = available;
         self.put(bytes);
-        self.seg_lim = orig;
+        self.remaining_cols += reserved;
         if code != 0 {
             self.sgr(0);
         }
@@ -273,12 +276,12 @@ impl FrameBuf {
         if last != 0 {
             self.sgr(SGR_RESET);
         }
-        self.seg_col += used.min(max_cols);
+        self.remaining_cols -= used.min(max_cols);
     }
 
     #[inline(never)]
     pub fn end_seg(&mut self) {
-        self.push_spaces(self.seg_lim.saturating_sub(self.seg_col));
+        self.push_spaces(self.remaining_cols);
     }
 
     #[inline(never)]
@@ -289,13 +292,12 @@ impl FrameBuf {
         self.push_raw(s);
     }
 
+    /// Moves the cursor to column 1 of the 1-based `row`.
     #[inline(never)]
-    pub fn move_to(&mut self, row: u16, col: u16) {
+    pub fn move_to_row(&mut self, row: u16) {
         self.push_raw(b"\x1b[");
         self.push_u64_right(row.max(1) as u64, 0);
-        self.push_byte(b';');
-        self.push_u64_right(col.max(1) as u64, 0);
-        self.push_byte(b'H');
+        self.push_raw(b";1H");
     }
 }
 

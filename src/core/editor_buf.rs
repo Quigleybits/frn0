@@ -198,6 +198,24 @@ impl EditorState {
         self.desired_col = self.cursor_col(buf);
     }
 
+    /// Moves the cursor to 1-based `(line_1, col_1)` (clamping to the last line and line end).
+    #[inline(never)]
+    pub fn goto_line_col(&mut self, buf: &[u8], line_1: usize, col_1: usize) {
+        let s = &buf[..self.len];
+        let mut rem = line_1.saturating_sub(1);
+        let mut ls = 0usize;
+        loop {
+            let le = find_line_end(s, ls);
+            if rem == 0 || le >= s.len() {
+                let pos = advance_chars(s, ls, le, col_1.saturating_sub(1));
+                self.set_cursor(buf, pos);
+                return;
+            }
+            ls = le + 1;
+            rem -= 1;
+        }
+    }
+
     pub fn move_home(&mut self, buf: &[u8]) {
         self.cursor = find_line_start(&buf[..self.len], self.cursor);
         self.desired_col = 0;
@@ -393,5 +411,52 @@ mod tests {
         wed.ensure_cursor_visible(&wbuf, 5, 5);
         assert_eq!(wed.scroll_x, 8);
         assert_eq!(wed.cursor_display_col(&wbuf), 8);
+    }
+
+    #[test]
+    fn goto_line_col_utf8_clamping_and_edge_cases() {
+        let mut buf = [0u8; 256];
+        let mut ed = EditorState::new();
+        ed.load_raw("alpha\ncafé 😀 end\nlast".as_bytes(), &mut buf).unwrap();
+
+        ed.goto_line_col(&buf, 1, 1);
+        assert_eq!(ed.cursor_line_col(&buf), (0, 0));
+        assert_eq!(ed.cursor, 0);
+
+        ed.goto_line_col(&buf, 2, 5);
+        assert_eq!(ed.cursor_line_col(&buf), (1, 4));
+        assert_eq!(ed.desired_col, 4);
+        // Line 2 starts at byte 6: "café" = 5 bytes -> col 5 lands on space before emoji.
+        assert_eq!(&buf[ed.cursor..ed.cursor + 1], b" ");
+
+        ed.goto_line_col(&buf, 2, 7);
+        assert_eq!(ed.cursor_line_col(&buf), (1, 6));
+        assert_eq!(&buf[ed.cursor..ed.cursor + 4], b" end");
+
+        // Past-EOL column clamps to line end.
+        ed.goto_line_col(&buf, 2, 999);
+        assert_eq!(ed.cursor_line_col(&buf), (1, 10));
+        assert_eq!(buf[ed.cursor], b'\n');
+
+        // Past-EOF line clamps to last line, col clamps to EOL.
+        ed.goto_line_col(&buf, 999, 999);
+        assert_eq!(ed.cursor_line_col(&buf), (2, 4));
+        assert_eq!(ed.cursor, ed.len);
+
+        // Trailing newline: line 3 is the final empty line at EOF.
+        ed.load_raw(b"one\ntwo\n", &mut buf).unwrap();
+        ed.goto_line_col(&buf, 3, 1);
+        assert_eq!(ed.cursor_line_col(&buf), (2, 0));
+        assert_eq!(ed.cursor, ed.len);
+        ed.goto_line_col(&buf, 50, 50);
+        assert_eq!(ed.cursor_line_col(&buf), (2, 0));
+        assert_eq!(ed.cursor, ed.len);
+
+        // Empty buffer never panics.
+        ed.load_raw(b"", &mut buf).unwrap();
+        ed.goto_line_col(&buf, 1, 1);
+        assert_eq!(ed.cursor_line_col(&buf), (0, 0));
+        ed.goto_line_col(&buf, 10, 10);
+        assert_eq!(ed.cursor_line_col(&buf), (0, 0));
     }
 }

@@ -609,6 +609,11 @@ unsafe fn raw_syscall5(
 }
 
 /// Out-of-line form for bounded count syscalls (`Result<u32, i32>` returns in `eax:edx`).
+#[inline(never)]
+unsafe fn raw_syscall3_u32(nr: usize, a1: usize, a2: usize, a3: usize) -> Result<u32, i32> {
+    unsafe { raw_syscall_u32(nr, a1, a2, a3, 0, 0) }
+}
+
 #[inline(always)]
 unsafe fn raw_syscall_u32(
     nr: usize,
@@ -631,6 +636,11 @@ unsafe fn syscall_u32(
     a4: usize,
 ) -> Result<u32, i32> {
     ret_val(unsafe { syscall_raw(a1, a2, a3, nr, a5, a4) }).map(|v| v as u32)
+}
+
+#[inline(never)]
+unsafe fn raw_syscall3_unit(nr: usize, a1: usize, a2: usize, a3: usize) -> Result<(), i32> {
+    unsafe { raw_syscall_unit(nr, a1, a2, a3, 0, 0) }
 }
 
 #[inline(always)]
@@ -723,7 +733,7 @@ unsafe fn raw_syscall_cstr_a2(
 
 #[inline]
 pub fn sys_read(fd: i32, buf: &mut [u8]) -> Result<u32, i32> {
-    unsafe { raw_syscall_u32(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0) }
+    unsafe { raw_syscall3_u32(SYS_READ, fd as usize, buf.as_mut_ptr() as usize, buf.len()) }
 }
 
 #[inline]
@@ -746,7 +756,7 @@ pub fn write_all(fd: i32, mut buf: &[u8]) -> Result<(), i32> {
 
 #[inline]
 pub fn sys_close(fd: i32) -> Result<(), i32> {
-    unsafe { raw_syscall_unit(SYS_CLOSE, fd as usize, 0, 0, 0, 0) }
+    unsafe { raw_syscall3_unit(SYS_CLOSE, fd as usize, 0, 0) }
 }
 
 pub fn sys_ppoll(fds: &mut [PollFd], timeout_ms: i32) -> Result<u32, i32> {
@@ -776,21 +786,19 @@ pub fn sys_ppoll(fds: &mut [PollFd], timeout_ms: i32) -> Result<u32, i32> {
 }
 
 #[inline(never)]
+fn read_clock(clock: usize, ts: &mut Timespec) -> Result<(), i32> {
+    unsafe {
+        raw_syscall3_unit(SYS_CLOCK_GETTIME, clock, ts as *mut Timespec as usize, 0)
+    }
+}
+
+#[inline(never)]
 pub fn sys_clock_gettime_realtime() -> Result<i64, i32> {
     let mut ts = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    unsafe {
-        raw_syscall_unit(
-            SYS_CLOCK_GETTIME,
-            CLOCK_REALTIME,
-            &mut ts as *mut Timespec as usize,
-            0,
-            0,
-            0,
-        )
-    }?;
+    read_clock(CLOCK_REALTIME, &mut ts)?;
     if ts.tv_sec < 0 || (ts.tv_nsec as u64) >= 1_000_000_000 {
         return Err(EINVAL);
     }
@@ -829,12 +837,20 @@ pub fn sys_fchmod_opath(opath_fd: i32, mode: u32) -> Result<(), i32> {
     sys_fchmodat(AT_FDCWD, proc_fd, mode, 0)
 }
 
+/// `/proc/self/fd/` prefix of a descriptor path; `PROC_FD_DIR` is the directory itself.
+const PROC_FD_PREFIX: &[u8] = b"/proc/self/fd/";
+const PROC_FD_DIR: &[u8] = PROC_FD_PREFIX.split_at(PROC_FD_PREFIX.len() - 1).0;
+
+/// NUL-terminated fallback `PATH` entry for children; `DEFAULT_PATH` is its value.
+const DEFAULT_PATH_ENV: &[u8] = b"PATH=/usr/bin:/bin\0";
+const DEFAULT_PATH: &[u8] = DEFAULT_PATH_ENV.split_at(5).1.split_at(13).0;
+
 #[inline(never)]
 pub fn format_proc_fd(fd: i32, out: &mut [u8; 32]) -> &[u8] {
     let mut nb = [0u8; 20];
     let pos = {
         let mut c = frn0::BufCursor::new(out, 32);
-        c.push(b"/proc/self/fd/");
+        c.push(PROC_FD_PREFIX);
         c.push(frn0::u64_to_dec(fd as u32 as u64, &mut nb));
         c.pos()
     };
@@ -911,13 +927,11 @@ pub fn landlock_restrict_mutations(root_fd: i32, extra_fd: i32, allow_sym: bool)
             parent_fd: fd,
         };
         unsafe {
-            raw_syscall_unit(
+            raw_syscall3_unit(
                 SYS_LANDLOCK_ADD_RULE,
                 rs as usize,
                 LANDLOCK_RULE_PATH_BENEATH,
                 &pb as *const LandlockPathBeneathAttr as usize,
-                0,
-                0,
             )
         }
         .is_ok()
@@ -925,8 +939,8 @@ pub fn landlock_restrict_mutations(root_fd: i32, extra_fd: i32, allow_sym: bool)
     let ok = add_rule(root_fd)
         && (extra_fd < 0 || add_rule(extra_fd))
         && unsafe {
-            raw_syscall_unit(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).is_ok()
-                && raw_syscall_unit(SYS_LANDLOCK_RESTRICT_SELF, rs as usize, 0, 0, 0, 0).is_ok()
+            raw_syscall3_unit(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0).is_ok()
+                && raw_syscall3_unit(SYS_LANDLOCK_RESTRICT_SELF, rs as usize, 0, 0).is_ok()
         };
     let _ = sys_close(rs);
     ok
@@ -949,13 +963,11 @@ enum ForkErr {
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct FileId {
-    pub ino: u64,
-    pub mnt_id: u64,
+    /// Inode identity. It is the first field, so `&id.pin` has the address of `&id`.
+    pub pin: PinIdentity,
     pub size: u64,
     pub mtime_sec: i64,
     pub ctime_sec: i64,
-    pub dev_major: u32,
-    pub dev_minor: u32,
     pub uid: u32,
     pub gid: u32,
     pub mtime_nsec: u32,
@@ -967,13 +979,10 @@ pub struct FileId {
 
 impl FileId {
     pub const ZERO: Self = Self {
-        ino: 0,
-        mnt_id: 0,
+        pin: PinIdentity::ZERO,
         size: 0,
         mtime_sec: 0,
         ctime_sec: 0,
-        dev_major: 0,
-        dev_minor: 0,
         uid: 0,
         gid: 0,
         mtime_nsec: 0,
@@ -985,12 +994,24 @@ impl FileId {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub struct PinIdentity {
     pub ino: u64,
     pub mnt_id: u64,
     pub dev_major: u32,
     pub dev_minor: u32,
+}
+
+impl PartialEq for PinIdentity {
+    #[inline(never)]
+    fn eq(&self, other: &Self) -> bool {
+        // Compare all four integer fields directly. A short-circuit chain
+        // makes LLVM emit a second GOT slot for its memory-compare helper.
+        (self.ino == other.ino)
+            & (self.mnt_id == other.mnt_id)
+            & (self.dev_major == other.dev_major)
+            & (self.dev_minor == other.dev_minor)
+    }
 }
 
 impl PinIdentity {
@@ -1064,7 +1085,7 @@ fn fork_blocked(pipe: &[i32; 2], old_mask: &mut u64) -> Result<i32, ForkErr> {
         let _ = sys_close(pipe[1]);
         return Err(ForkErr::Errno(e));
     }
-    match unsafe { raw_syscall_u32(SYS_FORK, 0, 0, 0, 0, 0) } {
+    match unsafe { raw_syscall3_u32(SYS_FORK, 0, 0, 0) } {
         Ok(0) => {
             IN_WORKER.store(true, Ordering::Release);
             RAW_ACTIVE.store(false, Ordering::Release);
@@ -1207,7 +1228,7 @@ fn run_in_landlock_child_raw(
 fn abort_child_on_fatal_mask(pid: usize) {
     restore_tty();
     let kill_ok = matches!(
-        unsafe { raw_syscall_unit(SYS_KILL, pid, SIGKILL as usize, 0, 0, 0) },
+        unsafe { raw_syscall3_unit(SYS_KILL, pid, SIGKILL as usize, 0) },
         Ok(()) | Err(ESRCH)
     );
     if !kill_ok {
@@ -1221,11 +1242,11 @@ fn abort_child_on_fatal_mask(pid: usize) {
     let mut tries = 0u8;
     let mut intrs = 0u8;
     while tries < 5 && intrs < 8 {
-        match unsafe { raw_syscall_u32(SYS_WAIT4, pid, &mut wstatus as *mut i32 as usize, WNOHANG, 0, 0) } {
+        match unsafe { raw_syscall3_u32(SYS_WAIT4, pid, &mut wstatus as *mut i32 as usize, WNOHANG) } {
             Ok(0) => {
                 tries += 1;
                 let _ = unsafe {
-                    raw_syscall_unit(SYS_NANOSLEEP, &ts as *const Timespec as usize, 0, 0, 0, 0)
+                    raw_syscall3_unit(SYS_NANOSLEEP, &ts as *const Timespec as usize, 0, 0)
                 };
             }
             Err(EINTR) => intrs += 1,
@@ -1237,7 +1258,7 @@ fn abort_child_on_fatal_mask(pid: usize) {
 #[inline(never)]
 fn wait4_eintr(pid: usize, status: &mut i32) -> bool {
     loop {
-        match unsafe { raw_syscall_u32(SYS_WAIT4, pid, status as *mut i32 as usize, 0, 0, 0) } {
+        match unsafe { raw_syscall3_u32(SYS_WAIT4, pid, status as *mut i32 as usize, 0) } {
             Ok(wpid) => return wpid as usize == pid,
             Err(EINTR) => continue,
             Err(_) => return false,
@@ -1248,17 +1269,7 @@ fn wait4_eintr(pid: usize, status: &mut i32) -> bool {
 #[inline(never)]
 fn monotonic_ms() -> Option<u64> {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-    if unsafe {
-        raw_syscall_unit(
-            SYS_CLOCK_GETTIME,
-            CLOCK_MONOTONIC,
-            &mut ts as *mut Timespec as usize,
-            0,
-            0,
-            0,
-        )
-    }
-    .is_ok()
+    if read_clock(CLOCK_MONOTONIC, &mut ts).is_ok()
         && ts.tv_sec >= 0
         && (ts.tv_nsec as u64) < 1_000_000_000
     {
@@ -1325,7 +1336,7 @@ fn sanitize_path_env(raw: &[u8], out: &mut [u8; MAX_PATH_BYTES + 8]) -> Result<*
         wrote_any = true;
     }
     if !wrote_any {
-        c.push(b"/usr/bin:/bin");
+        c.push(DEFAULT_PATH);
     }
     let pos = c.finish().ok_or(E2BIG)?;
     out[pos] = 0;
@@ -1407,7 +1418,7 @@ impl ExecBuf {
             if idx + 1 >= out.len() {
                 return Err(SpawnErr::Errno(E2BIG));
             }
-            out[idx] = b"PATH=/usr/bin:/bin\0".as_ptr();
+            out[idx] = DEFAULT_PATH_ENV.as_ptr();
             idx += 1;
         }
         out[idx] = core::ptr::null();
@@ -1439,14 +1450,14 @@ fn lift_fd_above_stdio(fd: OwnedFd) -> Result<OwnedFd, i32> {
     if fd.raw() > STDERR_FD {
         return Ok(fd);
     }
-    let raw = unsafe { raw_syscall_u32(SYS_FCNTL, fd.raw() as usize, F_DUPFD_CLOEXEC, 3, 0, 0) }?;
+    let raw = unsafe { raw_syscall3_u32(SYS_FCNTL, fd.raw() as usize, F_DUPFD_CLOEXEC, 3) }?;
     Ok(OwnedFd::new(raw as i32))
 }
 
 #[inline(never)]
 fn sys_dup2_eintr(oldfd: i32, newfd: i32) -> Result<(), i32> {
     loop {
-        match unsafe { raw_syscall_unit(SYS_DUP2, oldfd as usize, newfd as usize, 0, 0, 0) } {
+        match unsafe { raw_syscall3_unit(SYS_DUP2, oldfd as usize, newfd as usize, 0) } {
             Ok(()) => return Ok(()),
             Err(EINTR) => continue,
             Err(e) => return Err(e),
@@ -1470,7 +1481,7 @@ fn stat_reg_exec(fd: i32, stx: &mut Statx) -> Result<(), i32> {
 fn resolve_in_path(prog: &[u8], out: &mut [u8; MAX_PATH_BYTES + 1]) -> PathLookup {
     let path_env = match get_saved_env(b"PATH=", false) {
         Some(v) => v,
-        None => b"/usr/bin:/bin",
+        None => DEFAULT_PATH,
     };
     let mut first_err: Option<i32> = None;
     let mut start = 0usize;
@@ -1595,10 +1606,10 @@ const _: () = assert!(CHILD_DFL_MASK >> SIGWINCH == 0); // SIGWINCH (28) is the 
 
 #[inline(never)]
 fn pipe2_cloexec(fds: &mut [i32; 2]) -> Result<(), i32> {
-    unsafe { raw_syscall_unit(SYS_PIPE2, fds.as_mut_ptr() as usize, O_CLOEXEC as usize, 0, 0, 0) }?;
+    unsafe { raw_syscall3_unit(SYS_PIPE2, fds.as_mut_ptr() as usize, O_CLOEXEC as usize, 0) }?;
     for slot in fds.iter_mut() {
         if *slot <= STDERR_FD {
-            match unsafe { raw_syscall_u32(SYS_FCNTL, *slot as usize, F_DUPFD_CLOEXEC, 3, 0, 0) } {
+            match unsafe { raw_syscall3_u32(SYS_FCNTL, *slot as usize, F_DUPFD_CLOEXEC, 3) } {
                 Ok(n) => {
                     let _ = sys_close(*slot);
                     *slot = n as i32;
@@ -1618,7 +1629,7 @@ fn pipe2_cloexec(fds: &mut [i32; 2]) -> Result<(), i32> {
 #[inline(never)]
 fn set_fd_cloexec(fd: usize) -> Result<(), i32> {
     let flags = loop {
-        match unsafe { raw_syscall_u32(SYS_FCNTL, fd, F_GETFD, 0, 0, 0) } {
+        match unsafe { raw_syscall3_u32(SYS_FCNTL, fd, F_GETFD, 0) } {
             Ok(f) => break f as usize,
             Err(EINTR) => continue,
             Err(EBADF) => return Ok(()),
@@ -1629,7 +1640,7 @@ fn set_fd_cloexec(fd: usize) -> Result<(), i32> {
         return Ok(());
     }
     loop {
-        match unsafe { raw_syscall_unit(SYS_FCNTL, fd, F_SETFD, flags | FD_CLOEXEC, 0, 0) } {
+        match unsafe { raw_syscall3_unit(SYS_FCNTL, fd, F_SETFD, flags | FD_CLOEXEC) } {
             Ok(()) | Err(EBADF) => return Ok(()),
             Err(EINTR) => continue,
             Err(e) => return Err(e),
@@ -1642,7 +1653,7 @@ fn set_fd_cloexec(fd: usize) -> Result<(), i32> {
 /// FDs >= 3 `FD_CLOEXEC`, retries `EINTR`, skips only `EBADF`, and fails closed on any error.
 #[inline(never)]
 fn cloexec_via_proc_fd() -> Result<(), i32> {
-    let dfd = sys_openat(AT_FDCWD, b"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)?;
+    let dfd = sys_openat(AT_FDCWD, PROC_FD_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)?;
     let _dfd_guard = OwnedFd::new(dfd);
     let mut buf = [0u8; 4096];
     loop {
@@ -1685,7 +1696,7 @@ fn prepare_exec_fd(exec: &PinnedExec) -> Result<(), i32> {
     }
     if got == 2 && magic == *b"#!" {
         loop {
-            match unsafe { raw_syscall_unit(SYS_FCNTL, exec.fd.raw() as usize, F_SETFD, 0, 0, 0) } {
+            match unsafe { raw_syscall3_unit(SYS_FCNTL, exec.fd.raw() as usize, F_SETFD, 0) } {
                 Ok(()) => break,
                 Err(EINTR) => continue,
                 Err(e) => return Err(e),
@@ -1721,7 +1732,7 @@ fn execveat_fd(exec_fd: i32, argv: *const *const u8, envp: *const *const u8) -> 
 #[inline(never)]
 fn prepare_child_env(stdin_fd: i32) -> Result<(), i32> {
     match unsafe {
-        raw_syscall_unit(SYS_CLOSE_RANGE, 3, u32::MAX as usize, CLOSE_RANGE_CLOEXEC, 0, 0)
+        raw_syscall3_unit(SYS_CLOSE_RANGE, 3, u32::MAX as usize, CLOSE_RANGE_CLOEXEC)
     } {
         Ok(()) => {}
         Err(ENOSYS | EINVAL) => cloexec_via_proc_fd()?,
@@ -1751,7 +1762,7 @@ fn prepare_child_env(stdin_fd: i32) -> Result<(), i32> {
         fd += 1;
     }
     drop(dn);
-    unsafe { raw_syscall_unit(SYS_CHDIR, b"/\0".as_ptr() as usize, 0, 0, 0, 0) }
+    unsafe { raw_syscall3_unit(SYS_CHDIR, b"/\0".as_ptr() as usize, 0, 0) }
 }
 
 #[inline(never)]
@@ -1787,12 +1798,10 @@ pub fn run_wl_copy(data: &[u8]) -> WlCopyOutcome {
     let envp_ptr = sc.get_mut().envp.as_ptr();
 
     let Ok(mfd_raw) = (unsafe {
-        raw_syscall_u32(
+        raw_syscall3_u32(
             SYS_MEMFD_CREATE,
             b"c\0".as_ptr() as usize,
             MFD_CLOEXEC | MFD_ALLOW_SEALING,
-            0,
-            0,
             0,
         )
     }) else {
@@ -1800,8 +1809,8 @@ pub fn run_wl_copy(data: &[u8]) -> WlCopyOutcome {
     };
     let mfd = mfd_raw as i32;
     if write_all(mfd, data).is_err()
-        || unsafe { raw_syscall_unit(SYS_LSEEK, mfd as usize, 0, 0, 0, 0) }.is_err()
-        || unsafe { raw_syscall_unit(SYS_FCNTL, mfd as usize, F_ADD_SEALS, MFD_SEAL_RO, 0, 0) }
+        || unsafe { raw_syscall3_unit(SYS_LSEEK, mfd as usize, 0, 0) }.is_err()
+        || unsafe { raw_syscall3_unit(SYS_FCNTL, mfd as usize, F_ADD_SEALS, MFD_SEAL_RO) }
             .is_err()
     {
         let _ = sys_close(mfd);
@@ -1836,7 +1845,7 @@ pub fn run_wl_copy(data: &[u8]) -> WlCopyOutcome {
     }
     drop(exec);
 
-    let exited = if let Ok(pidfd_raw) = unsafe { raw_syscall_u32(SYS_PIDFD_OPEN, pid, 0, 0, 0, 0) } {
+    let exited = if let Ok(pidfd_raw) = unsafe { raw_syscall3_u32(SYS_PIDFD_OPEN, pid, 0, 0) } {
         let pidfd = pidfd_raw as i32;
         let ok = if let Some(start_ms) = monotonic_ms() {
             let deadline = start_ms.saturating_add(1000);
@@ -1854,7 +1863,7 @@ pub fn run_wl_copy(data: &[u8]) -> WlCopyOutcome {
                     revents: 0,
                 };
                 match unsafe {
-                    raw_syscall_u32(SYS_POLL, &mut pf as *mut PollFd as usize, 1, rem as usize, 0, 0)
+                    raw_syscall3_u32(SYS_POLL, &mut pf as *mut PollFd as usize, 1, rem as usize)
                 } {
                     Ok(0) => break false,
                     Ok(_) => break (pf.revents & (POLLIN | POLLHUP | POLLERR)) != 0,
@@ -1871,7 +1880,7 @@ pub fn run_wl_copy(data: &[u8]) -> WlCopyOutcome {
         false
     };
     if !exited {
-        let _ = unsafe { raw_syscall_unit(SYS_KILL, pid, SIGKILL as usize, 0, 0, 0) };
+        let _ = unsafe { raw_syscall3_unit(SYS_KILL, pid, SIGKILL as usize, 0) };
     }
     let mut wstatus = -1i32;
     let waited = wait4_eintr(pid, &mut wstatus);
@@ -1971,12 +1980,12 @@ pub fn spawn_external_detached(
     if pid1 == 0 {
         let _ = sys_close(err_pipe[0]);
         let _ = sys_close(ack_pipe[0]);
-        if let Err(e) = unsafe { raw_syscall_unit(SYS_SETSID, 0, 0, 0, 0, 0) } {
+        if let Err(e) = unsafe { raw_syscall3_unit(SYS_SETSID, 0, 0, 0) } {
             let _ = sys_close(ack_pipe[1]);
             fail_pipe_exit(err_pipe[1], e, 1);
         }
 
-        match unsafe { raw_syscall_u32(SYS_FORK, 0, 0, 0, 0, 0) } {
+        match unsafe { raw_syscall3_u32(SYS_FORK, 0, 0, 0) } {
             Ok(0) => {
                 // Grandchild: complete ALL setup (cloexec, signals, chdir, stdio, AND shebang
                 // inspection + script FD flag clearing) BEFORE final symlink-free identity checks
@@ -2084,7 +2093,7 @@ pub fn sys_readlinkat(dirfd: i32, path: &[u8], buf: &mut [u8]) -> Result<usize, 
 
 #[inline]
 pub fn sys_geteuid() -> u32 {
-    unsafe { raw_syscall_u32(SYS_GETEUID, 0, 0, 0, 0, 0) }.unwrap_or(u32::MAX)
+    unsafe { raw_syscall3_u32(SYS_GETEUID, 0, 0, 0) }.unwrap_or(u32::MAX)
 }
 
 #[inline(never)]
@@ -2122,13 +2131,13 @@ pub fn sys_getrandom(mut buf: &mut [u8]) -> Result<(), i32> {
 
 #[inline]
 fn sys_gettid() -> u32 {
-    unsafe { raw_syscall_u32(SYS_GETTID, 0, 0, 0, 0, 0) }.unwrap_or(0)
+    unsafe { raw_syscall3_u32(SYS_GETTID, 0, 0, 0) }.unwrap_or(0)
 }
 
 #[inline(never)]
 pub fn sys_fsync(fd: i32) -> Result<(), i32> {
     loop {
-        match unsafe { raw_syscall_unit(SYS_FSYNC, fd as usize, 0, 0, 0, 0) } {
+        match unsafe { raw_syscall3_unit(SYS_FSYNC, fd as usize, 0, 0) } {
             Ok(()) => return Ok(()),
             Err(EINTR) => continue,
             Err(e) => return Err(e),
@@ -2138,18 +2147,18 @@ pub fn sys_fsync(fd: i32) -> Result<(), i32> {
 
 #[inline]
 pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), i32> {
-    unsafe { raw_syscall_unit(SYS_FCHMOD, fd as usize, mode as usize, 0, 0, 0) }
+    unsafe { raw_syscall3_unit(SYS_FCHMOD, fd as usize, mode as usize, 0) }
 }
 
 #[inline]
 pub fn sys_fchown(fd: i32, uid: u32, gid: u32) -> Result<(), i32> {
-    unsafe { raw_syscall_unit(SYS_FCHOWN, fd as usize, uid as usize, gid as usize, 0, 0) }
+    unsafe { raw_syscall3_unit(SYS_FCHOWN, fd as usize, uid as usize, gid as usize) }
 }
 
 #[inline]
 pub fn sys_flistxattr(fd: i32, buf: &mut [u8]) -> Result<u32, i32> {
     unsafe {
-        raw_syscall_u32(SYS_FLISTXATTR, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0)
+        raw_syscall3_u32(SYS_FLISTXATTR, fd as usize, buf.as_mut_ptr() as usize, buf.len())
     }
 }
 
@@ -2220,7 +2229,7 @@ pub fn sys_faccessat2_fd(fd: i32, mode: u32, flags: u32) -> Result<(), i32> {
 #[inline]
 pub fn sys_getdents64(fd: i32, buf: &mut [u8]) -> Result<u32, i32> {
     unsafe {
-        raw_syscall_u32(SYS_GETDENTS64, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0)
+        raw_syscall3_u32(SYS_GETDENTS64, fd as usize, buf.as_mut_ptr() as usize, buf.len())
     }
 }
 
@@ -2465,13 +2474,13 @@ extern "C" fn handle_fatal_crash(sig: i32) {
     let _ = sys_sigprocmask(SIG_UNBLOCK, &unblk, core::ptr::null_mut());
     // frn0 never creates a thread, so this thread is the group leader: tid == tgid == pid.
     let tid = sys_gettid() as usize;
-    let _ = unsafe { raw_syscall_unit(SYS_TGKILL, tid, tid, sig as usize, 0, 0) };
+    let _ = unsafe { raw_syscall3_unit(SYS_TGKILL, tid, tid, sig as usize) };
     sys_exit_group(128 + sig);
 }
 
 #[inline(never)]
 unsafe fn sys_ioctl(fd: i32, req: usize, arg: usize) -> Result<(), i32> {
-    unsafe { raw_syscall_unit(SYS_IOCTL, fd as usize, req, arg, 0, 0) }
+    unsafe { raw_syscall3_unit(SYS_IOCTL, fd as usize, req, arg) }
 }
 
 fn restore_tty() {
@@ -2563,7 +2572,7 @@ pub fn enter_raw_terminal() -> Result<(u16, u16), i32> {
         _pad: 0,
         ss_size: ALT_STACK_SIZE,
     };
-    unsafe { raw_syscall_unit(SYS_SIGALTSTACK, &alt as *const StackT as usize, 0, 0, 0, 0) }?;
+    unsafe { raw_syscall3_unit(SYS_SIGALTSTACK, &alt as *const StackT as usize, 0, 0) }?;
 
     // 3. Mask SIGINT/SIGTERM/SIGWINCH so they are delivered atomically only inside ppoll.
     let mut old_mask = 0u64;
@@ -2579,11 +2588,16 @@ pub fn enter_raw_terminal() -> Result<(u16, u16), i32> {
     if let Err(e) = install_sig_dfl(SIGCHLD)
         .and_then(|()| install_sig_ign(SIGPIPE))
         .and_then(|()| install_sig(SIGWINCH, handle_winch, 0))
-        .and_then(|()| install_sig(SIGINT, handle_term, 0))
-        .and_then(|()| install_sig(SIGTERM, handle_term, 0))
-        .and_then(|()| install_sig(SIGSEGV, handle_fatal_crash, crash))
-        .and_then(|()| install_sig(SIGBUS, handle_fatal_crash, crash))
-        .and_then(|()| install_sig(SIGABRT, handle_fatal_crash, crash))
+        .and_then(|()| {
+            [SIGINT, SIGTERM]
+                .into_iter()
+                .try_for_each(|sig| install_sig(sig, handle_term, 0))
+        })
+        .and_then(|()| {
+            [SIGSEGV, SIGBUS, SIGABRT]
+                .into_iter()
+                .try_for_each(|sig| install_sig(sig, handle_fatal_crash, crash))
+        })
     {
         restore_terminal();
         return Err(e);
@@ -2671,7 +2685,7 @@ fn alloc_mmap_or_die(len: usize) -> *mut u8 {
 #[inline(never)]
 fn munmap_checked(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
-        let _ = unsafe { raw_syscall_unit(SYS_MUNMAP, ptr as usize, len, 0, 0, 0) };
+        let _ = unsafe { raw_syscall3_unit(SYS_MUNMAP, ptr as usize, len, 0) };
     }
 }
 
@@ -2725,22 +2739,22 @@ impl<const N: usize> Drop for MmapBytes<N> {
 }
 
 /// Safe grow-up-to-capacity `mmap`-backed vector with real Rust bounds checks.
-pub struct MmapVec<T: Copy> {
+pub struct MmapVec<T: Copy, const CAP: usize> {
     ptr: *mut T,
     len: usize,
-    cap: usize,
-    byte_len: usize,
 }
 
-impl<T: Copy> MmapVec<T> {
-    pub fn with_capacity(cap: usize) -> Self {
-        let byte_len = cap.checked_mul(size_of::<T>()).expect("mmap capacity overflow");
-        assert!(byte_len > 0 && core::mem::align_of::<T>() <= 4096);
+impl<T: Copy, const CAP: usize> MmapVec<T, CAP> {
+    const BYTE_LEN: usize = {
+        let bytes = CAP.checked_mul(size_of::<T>()).expect("mmap capacity overflow");
+        assert!(bytes > 0 && core::mem::align_of::<T>() <= 4096);
+        bytes
+    };
+
+    pub fn new() -> Self {
         Self {
-            ptr: alloc_mmap_or_die(byte_len) as *mut T,
+            ptr: alloc_mmap_or_die(Self::BYTE_LEN) as *mut T,
             len: 0,
-            cap,
-            byte_len,
         }
     }
 
@@ -2750,13 +2764,8 @@ impl<T: Copy> MmapVec<T> {
     }
 
     #[inline]
-    pub fn cap(&self) -> usize {
-        self.cap
-    }
-
-    #[inline]
     pub fn is_full(&self) -> bool {
-        self.len >= self.cap
+        self.len >= CAP
     }
 
     #[inline]
@@ -2773,7 +2782,7 @@ impl<T: Copy> MmapVec<T> {
 
     #[inline]
     pub fn push(&mut self, val: T) -> Option<usize> {
-        if self.len >= self.cap {
+        if self.len >= CAP {
             return None;
         }
         let idx = self.len;
@@ -2793,7 +2802,7 @@ impl<T: Copy> MmapVec<T> {
     }
 }
 
-impl<T: Copy> Index<usize> for MmapVec<T> {
+impl<T: Copy, const CAP: usize> Index<usize> for MmapVec<T, CAP> {
     type Output = T;
     #[inline]
     fn index(&self, idx: usize) -> &T {
@@ -2801,16 +2810,16 @@ impl<T: Copy> Index<usize> for MmapVec<T> {
     }
 }
 
-impl<T: Copy> IndexMut<usize> for MmapVec<T> {
+impl<T: Copy, const CAP: usize> IndexMut<usize> for MmapVec<T, CAP> {
     #[inline]
     fn index_mut(&mut self, idx: usize) -> &mut T {
         &mut self.as_mut_slice()[idx]
     }
 }
 
-impl<T: Copy> Drop for MmapVec<T> {
+impl<T: Copy, const CAP: usize> Drop for MmapVec<T, CAP> {
     fn drop(&mut self) {
-        munmap_checked(self.ptr as *mut u8, self.byte_len);
+        munmap_checked(self.ptr as *mut u8, Self::BYTE_LEN);
     }
 }
 

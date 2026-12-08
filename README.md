@@ -1,13 +1,13 @@
 # frn0
 
-*`frn0` is the zero-dependency static sibling of [`frn`](https://github.com/Quigleybits/frn) (`frn` = **file right now**, and short for **fern**, nature's branching file tree) — a pure stable `no_std` Rust static PIE Linux terminal file manager and TUI file browser (`< 100 KB` in the GitHub Release build, `~102 KB` via `cargo install`).*
+*`frn0` is the zero-dependency static sibling of [`frn`](https://github.com/Quigleybits/frn) (`frn` = **file right now**, and short for **fern**, nature's branching file tree) — a pure stable `no_std` Rust static PIE Linux terminal file manager and TUI file browser (`< 100 KB` in the GitHub Release build, `~100 KB` via `cargo install`).*
 
-Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 99 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
+Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 98 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
 
 ## At a glance (measured on Linux `x86_64`)
 
-- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`99 KB` / `99,368 B` with `rust-lld`, `99,472 B` with GNU `ld.bfd`)
-- **Binary size (`cargo install frn0 --locked`):** `~102 KB` stripped (`101,672 B` with `rust-lld`, `101,776 B` with GNU `ld.bfd`)
+- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`98 KB` / `98,136 B` with `rust-lld`, `98,240 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`)
+- **Binary size (`cargo install frn0 --locked`):** `~100 KB` stripped (`99,800 B` with `rust-lld`, `99,904 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`; exact size depends on Rust version and linker)
 - **Dependencies:** `0` crates, `0` `libc`, `0` `core::fmt`, `0` shared libraries (`DT_NEEDED = 0`, `PT_INTERP = 0`)
 - **Startup:** `~0.3 ms` cold start
 - **Hardening:** static PIE (`ET_DYN`, `DF_1_PIE`) with kernel ASLR, strict W^X segments, and non-executable `PT_GNU_STACK`
@@ -15,11 +15,11 @@ Classic 64 KB machines like the Commodore 64 fit complete, responsive software i
 
 ## `frn` vs `frn0`
 
-Need syntax highlighting, undo/redo, in-file search, `inotify` reload, or a sandboxed git UI? Use **[`frn`](https://github.com/Quigleybits/frn)**. Want a single static PIE binary you can drop onto any Linux `x86_64` SSH box, container, popup, or rescue shell with zero runtime libraries (`< 100 KB` / `99 KB` from GitHub Releases or `./build.sh`, `~102 KB` via `cargo install`)? Use **`frn0`**.
+Need syntax highlighting, undo/redo, in-file search, `inotify` reload, or a sandboxed git UI? Use **[`frn`](https://github.com/Quigleybits/frn)**. Want a single static PIE binary you can drop onto any Linux `x86_64` SSH box, container, popup, or rescue shell with zero runtime libraries (`< 100 KB` / `98 KB` from GitHub Releases or `./build.sh`, `~100 KB` via `cargo install`)? Use **`frn0`**.
 
 | | [`frn`](https://github.com/Quigleybits/frn) | `frn0` (this repo) |
 |---|---|---|
-| Binary size | `992 KB` (`< 1 MB`, glibc dynamic) | `99 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `~102 KB` (`cargo install`), static PIE `no_std` |
+| Binary size | `< 1 MB` (glibc dynamic) | `98 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `~100 KB` (`cargo install`, `rustc 1.100.1`), static PIE `no_std` |
 | Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc`, `0` shared libraries |
 | Cold start | `~1.7 ms` | `~0.3 ms` |
 | Editor & preview | `16 MB` editor, undo/redo, find, wrap, syntax coloring, raster headers, `inotify` live reload | `64 KiB` live preview, `1 MiB` UTF-8 editor with exact `CRLF`/`LF` preservation & atomic saves |
@@ -37,10 +37,10 @@ Need syntax highlighting, undo/redo, in-file search, `inotify` reload, or a sand
 
 ### Pre-built static binary (GitHub Releases — < 100 KB)
 
-Download the latest static `x86_64` tarball (`99,368 B` built with `rust-lld`; `99,472 B` with GNU `ld.bfd`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
+Download the latest static `x86_64` tarball (`98,136 B` built with `rust-lld`; `98,240 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
 
 ```sh
-ver=0.1.1 # replace with the latest release tag
+ver=0.1.2 # replace with the latest release tag
 base="https://github.com/Quigleybits/frn0/releases/download/v$ver"
 tgz="frn0-v$ver-x86_64-linux-static.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -52,7 +52,7 @@ grep -F "  $tgz" SHA256SUMS | sha256sum -c - &&
 
 If you previously installed `frn0` as a local Arch package (`pacman -Qm frn0`), remove it with `sudo pacman -R frn0` and install the pre-built GitHub Release binary above instead.
 
-### Install from crates.io (`cargo install` — ~102 KB)
+### Install from crates.io (`cargo install` — ~100 KB)
 
 Requires `x86_64` Linux, stable Rust (`edition = "2024"`), and a C linker driver (`cc`/`gcc`) with `rust-lld` (default) or GNU `ld.bfd`:
 
@@ -60,7 +60,7 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), and a C linker driver
 cargo install frn0 --locked
 ```
 
-This produces a stripped static PIE binary (`101,672 B` with default `rust-lld`; `101,776 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`). Plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~2.3 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
+This produces a stripped static PIE binary (`99,800 B` with default `rust-lld`; `99,904 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`, measured on `rustc 1.100.1` on Linux `x86_64`). Exact `cargo install` size varies with Rust version and linker; plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~1.7 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
 
 ### Build from source (`./build.sh` — < 100 KB)
 
@@ -68,10 +68,10 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), a C linker driver (`c
 
 ```sh
 ./build.sh
-./dist/frn0 [PATH]
+./dist/frn0
 ```
 
-`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`99,368 B` with `rust-lld`, `99,472 B` with GNU `ld.bfd`). To build with GNU `ld.bfd`:
+`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`98,136 B` with `rust-lld`, `98,240 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`). To build with GNU `ld.bfd`:
 
 ```sh
 RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" ./build.sh
@@ -86,11 +86,17 @@ cargo test --lib --locked
 ## Quick start & CLI usage
 
 ```sh
-frn0              # browse the current directory
-frn0 /path/to/dir # browse a specific directory
-frn0 --version    # print version (-V)
-frn0 --help       # print usage (-h)
+frn0                            # browse the current directory
+frn0 /path/to/dir               # browse a specific directory
+frn0 src/main.rs                # open a file directly in the editor
+frn0 src/main.rs:42             # open a file at line 42
+frn0 src/main.rs:42:5           # open a file at line 42, column 5
+GIT_EDITOR=frn0 git commit      # use frn0 directly as GIT_EDITOR
+frn0 --version                  # print version (-V)
+frn0 --help                     # print usage (-h)
 ```
+
+CLI symlink targets (including symlinks pointing inside the same folder or through an intermediate symlink directory) are refused with `symlink blocked` before entering the terminal — open the real path instead.
 
 Press `F1` (or `Alt-H`) in browse, preview, edit, or input-field modes for the in-app keybindings overlay (ignored during confirmation prompts), `Ctrl-L` to jump directly to a folder or file via the path bar, and `Ctrl-Q` to quit.
 
@@ -104,7 +110,7 @@ Press `F1` (or `Alt-H`) in browse, preview, edit, or input-field modes for the i
 ## Security model
 
 - **Memory safety boundary:** `#![deny(unsafe_code)]` across the entire crate outside `src/sys.rs` (raw Linux syscalls, RAII `OwnedFd`, `MmapBytes`/`MmapVec`) and `src/core/simd.rs` (SSE2 helpers).
-- **Folder containment:** pins the opened workspace root descriptor and resolves lookups beneath the pinned workspace root (tree walks, previews, opens, saves, creates, and renames) through `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) plus `statx` mount-ID verification (external launches pin targets beneath the root with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`; opening or switching roots via CLI or the `Ctrl-L` path bar resolves the new root with `openat` before pinning it).
+- **Folder containment:** pins the opened workspace root descriptor and resolves lookups beneath the pinned workspace root (tree walks, previews, opens, saves, creates, and renames) through `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`) plus `statx` mount-ID verification (external launches pin targets beneath the root with `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`; CLI arguments resolve through `openat2(RESOLVE_NO_SYMLINKS)` and refuse all symlink components before pinning, while the `Ctrl-L` path bar pins the target inode before opening files, resolving regular-file symlinks via their pinned canonical path).
 - **Landlock write confinement:** file saves, creates, renames, first-use Trash directory bootstrap, and Trash moves run inside short-lived forked children confined by Linux Landlock (`ABI >= 2` with `REFER`): saves, creates, and renames are scoped to the pinned root directory; first-use Trash directory bootstrap runs under a dedicated worker scoped to the deepest existing trusted ancestor directory, and Trash moves run under a worker scoped to the pinned root and verified `0700` Trash directory (never permanent unlink; the parent process may repair permissions on an existing `Trash` directory before launching the move worker).
 - **Hardened atomic saves:** creates an unnamed `O_TMPFILE` in the target's parent directory, links it into a random private `0700` staging directory, and swaps via cross-directory `renameat2(RENAME_EXCHANGE)`, preserving ownership, permissions (stripping setuid/setgid), and non-capability xattrs/ACLs (including `user.*` xattrs and POSIX ACLs while dropping `security.capability`), and refusing hard-linked targets and external conflicts.
 - **Terminal & launcher defense:** sanitizes C0/C1 controls, ANSI escapes, bidi overrides, and invisible/tag characters before drawing; enforces bracketed-paste taint and SGR stream validation; external launches refuse `.desktop`/`.directory` files, strip `LD_*`, enforce absolute-only `PATH`, close descriptors `>= 3`, and re-verify symlink-free target identity right before `execveat`.
