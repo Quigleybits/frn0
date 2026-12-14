@@ -71,6 +71,13 @@ const WIDE_WIDTH_DELTA: &[u8] = &[
 
 const CJK_UNIFIED_IDEOGRAPHS: core::ops::RangeInclusive<u32> = 0x4E00..=0x9FFF;
 
+pub(crate) fn fast_width(cp: u32) -> Option<usize> {
+    match cp {
+        0xAE..=0x34E => Some(usize::from(cp < 0x300)),
+        _ => CJK_UNIFIED_IDEOGRAPHS.contains(&cp).then_some(2),
+    }
+}
+
 #[inline(never)]
 pub(crate) fn contains_delta(mut cp: u32, table: &[u8]) -> bool {
     let mut val = 0u32;
@@ -113,9 +120,11 @@ pub fn char_display_width(ch: char) -> usize {
     if cp < 0xA0 {
         return 0;
     }
-    if CJK_UNIFIED_IDEOGRAPHS.contains(&cp) {
-        return 2;
-    }
+    fast_width(cp).unwrap_or_else(|| other_char_display_width(cp))
+}
+
+#[inline(never)]
+pub(crate) fn other_char_display_width(cp: u32) -> usize {
     if cp == 0x17D8 {
         return 3;
     }

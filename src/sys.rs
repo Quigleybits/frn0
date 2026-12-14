@@ -1326,6 +1326,20 @@ fn get_saved_env(key_eq: &[u8], skip_empty: bool) -> Option<&'static [u8]> {
     None
 }
 
+/// Yield absolute PATH components unchanged, in search order.
+#[inline(never)]
+fn next_absolute_dir<'a>(path: &'a [u8], start: &mut usize) -> Option<&'a [u8]> {
+    while *start < path.len() {
+        let tail = path.get(*start..)?;
+        let len = tail.iter().position(|&b| b == b':').unwrap_or(tail.len());
+        *start += len + 1;
+        if tail[0] == b'/' {
+            return Some(&tail[..len]);
+        }
+    }
+    None
+}
+
 /// Writes a NUL-terminated `"PATH=..."` containing ONLY absolute `/...` entries from `raw`
 /// (defaulting to `/usr/bin:/bin` if none remain) so downstream helpers (`omarchy-launch-tui`,
 /// `mpv`, `omacut`, `xdg-open`, `wl-copy`) obey the absolute-only `PATH` policy.
@@ -1336,16 +1350,7 @@ fn sanitize_path_env(raw: &[u8], out: &mut [u8; MAX_PATH_BYTES + 8]) -> Result<*
     c.push(b"PATH=");
     let mut wrote_any = false;
     let mut start = 0usize;
-    while start < raw.len() {
-        let mut end = start;
-        while end < raw.len() && raw[end] != b':' {
-            end += 1;
-        }
-        let dir = &raw[start..end];
-        start = end + 1;
-        if dir.is_empty() || dir[0] != b'/' {
-            continue;
-        }
+    while let Some(dir) = next_absolute_dir(raw, &mut start) {
         if wrote_any {
             c.push(b":");
         }
@@ -1502,16 +1507,7 @@ fn resolve_in_path(prog: &[u8], out: &mut [u8; MAX_PATH_BYTES + 1]) -> PathLooku
     };
     let mut first_err: Option<i32> = None;
     let mut start = 0usize;
-    while start < path_env.len() {
-        let mut end = start;
-        while end < path_env.len() && path_env[end] != b':' {
-            end += 1;
-        }
-        let dir = &path_env[start..end];
-        start = end + 1;
-        if dir.is_empty() || dir[0] != b'/' {
-            continue;
-        }
+    while let Some(dir) = next_absolute_dir(path_env, &mut start) {
         let dir = frn0::path::trim_trailing_slashes(dir);
         let Some(pos) =
             frn0::path::join_path(if dir == b"/" { b"" } else { dir }, prog, &mut out[..])

@@ -663,43 +663,45 @@ impl InputDecoder {
         }
         let mut p1 = 0u16;
         let mut p2 = 0u16;
-        let mut ev_type = 0u16;
-        let mut saw_ev_sub = false;
-        let mut semi = 0u8;
-        let mut sub = 0u8;
+        let mut eff_ev = 1u16; // The default event is a key press.
+        let mut modifier = false;
+        let mut sub = false;
         for &b in params {
             if b == b';' {
-                semi = semi.saturating_add(1);
-                sub = 0;
-            } else if b == b':' {
-                sub = sub.saturating_add(1);
-                if semi == 1 && sub == 1 {
-                    saw_ev_sub = true;
-                } else if semi == 1 && sub >= 2 {
-                    ev_type = 0;
+                // Fields after the modifier cannot affect the key or paste state.
+                if modifier {
+                    break;
                 }
+                modifier = true;
+                sub = false;
+            } else if b == b':' {
+                if modifier {
+                    eff_ev = 0;
+                    if sub {
+                        break; // Multiple event subfields invalidate the event type.
+                    }
+                }
+                sub = true;
             } else if b.is_ascii_digit() {
                 let d = (b - b'0') as u16;
-                match (semi, sub) {
-                    (0, 0) if p1 < 1000 => p1 = p1 * 10 + d,
-                    (1, 0) if p2 < 1000 => p2 = p2 * 10 + d,
-                    (1, 1) if ev_type < 100 => ev_type = ev_type * 10 + d,
+                match (modifier, sub) {
+                    (false, false) if p1 < 1000 => p1 = p1 * 10 + d,
+                    (true, false) if p2 < 1000 => p2 = p2 * 10 + d,
+                    (true, true) if eff_ev < 100 => eff_ev = eff_ev * 10 + d,
                     _ => {}
                 }
             }
         }
-        // Kitty keyboard protocol `:event-type` (omitted or 1 = press, 2 = repeat, 3 = release).
-        let eff_ev = if saw_ev_sub { ev_type } else { 1 };
         let modi = if p2 != 0 {
             p2
-        } else if semi == 0 && p1 == 5 {
+        } else if !modifier && p1 == 5 {
             5
         } else {
             0
         };
         if final_b == b'~' {
             // The two bracketed-paste markers change decoder state; every other `~` key is a constant.
-            if semi == 0 && (p1 == 200 || p1 == 201) {
+            if !modifier && (p1 == 200 || p1 == 201) {
                 let end = p1 == 201;
                 self.in_paste = !end;
                 self.paste_tainted |= end;

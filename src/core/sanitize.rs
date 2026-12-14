@@ -6,7 +6,7 @@
 //! caps consecutive combining marks at `MAX_COMBINING_MARKS` (2 per base cell).
 
 use crate::simd::find_unsafe_byte_sse2;
-use crate::width_table::char_display_width;
+use crate::width_table::{fast_width, other_char_display_width};
 
 pub const MAX_COMBINING_MARKS: u8 = 2;
 pub const LINE_STYLE_TEXT: u8 = 0;
@@ -69,7 +69,9 @@ pub fn is_valid_utf8_no_nul(mut bytes: &[u8]) -> bool {
         if b == 0 {
             return false;
         }
-        let len = if b < 0x80 {
+        let len = if b < 0x80 && !matches!(bytes, [_, 1..=0x7F, ..]) {
+            1
+        } else if b < 0x80 {
             // Unlike display text, all ASCII controls except NUL are legal here.
             crate::simd::ascii_prefix(bytes, 1, 0x7f)
         } else if let Some((_, len)) = decode_utf8(bytes) {
@@ -188,18 +190,32 @@ pub fn is_forbidden_unicode(ch: char) -> bool {
 /// Decodes one sanitized display unit at the start of `s`, returning
 /// `(sanitized_bytes, bytes_consumed, display_width)`.
 /// Control bytes, DEL, forbidden Unicode, and invalid UTF-8 map to `("?", blen, 1)`.
-#[inline(never)]
 pub fn decode_display_unit(s: &[u8]) -> (&[u8], usize, usize) {
+    display_unit(s, 0, 0)
+}
+
+fn display_unit(s: &[u8], tab_width: usize, ascii_limit: usize) -> (&[u8], usize, usize) {
     let b = s[0];
     if (0x20..=0x7E).contains(&b) {
+        if ascii_limit > 0 {
+            let n = find_unsafe_byte_sse2(&s[..s.len().min(ascii_limit)]);
+            return (&s[..n], n, n);
+        }
         return (&s[..1], 1, 1);
-    }
-    if b < 0x20 || b == 0x7F {
+    } else if b == b'\t' && tab_width != 0 {
+        return (SPACES, 1, tab_width);
+    } else if b < 0x80 {
         return (b"?", 1, 1);
     }
     match decode_utf8(s) {
-        Some((ch, blen)) if !is_forbidden_unicode(ch) => (&s[..blen], blen, char_display_width(ch)),
-        Some((_, blen)) => (b"?", blen, 1),
+        Some((ch, n)) => {
+            let width = match fast_width(ch as u32) {
+                Some(w) => w,
+                None if is_forbidden_unicode(ch) => return (b"?", n, 1),
+                None => other_char_display_width(ch as u32),
+            };
+            (&s[..n], n, width)
+        }
         None => (b"?", 1, 1),
     }
 }
@@ -234,16 +250,8 @@ const SPACES: &[u8; 4] = b"    ";
 /// Decode one unit or group at most `ascii_limit` printable ASCII cells.
 /// A zero limit disables grouping, so a cursor gets its own unit and
 /// column lookup can still consume trailing combining marks.
-#[inline(never)]
 fn line_unit(rest: &[u8], col: usize, ascii_limit: usize) -> (&[u8], usize, usize) {
-    if ascii_limit > 0 && (0x20..=0x7E).contains(&rest[0]) {
-        let n = find_unsafe_byte_sse2(&rest[..rest.len().min(ascii_limit)]);
-        (&rest[..n], n, n)
-    } else if rest[0] == b'\t' {
-        (SPACES, 1, 4 - (col & 3))
-    } else {
-        decode_display_unit(rest)
-    }
+    display_unit(rest, 4 - (col & 3), ascii_limit)
 }
 
 /// Byte length and width of the longest prefix fitting in `target_col` cells.
@@ -785,6 +793,7 @@ mod tests {
     fn forbidden_table_matches_reference_for_every_scalar() {
         for cp in 0..=0x10FFFFu32 {
             if let Some(ch) = char::from_u32(cp) {
+                assert!(fast_width(cp).is_none() || !is_forbidden_reference(cp));
                 assert_eq!(
                     is_forbidden_unicode(ch),
                     is_forbidden_reference(cp),

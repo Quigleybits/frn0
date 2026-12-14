@@ -29,7 +29,7 @@ SECTIONS
         *(.text.*find_line_end)
         *(.text.*line_start_col)
         *(.text.*decode_utf8)
-        *(.text.*char_display_width)
+        *(.text.*is_valid_utf8_no_nul)
         *(.text.*contains_delta)
         /* Keep the newline scan loop in one 64-byte line in both profiles. */
         *(.text.*count_newlines_sse2)
@@ -37,6 +37,7 @@ SECTIONS
         /* Keep first-walk and per-name filtering independent of frame code size. */
         *(.text.*filter_visible)
         *(.text.*ensure_full_walk)
+        *(.text.*other_char_display_width)
         *(.text SORT_BY_ALIGNMENT(.text.*))
     } :text
 
