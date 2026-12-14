@@ -13,25 +13,30 @@ pub enum LineEnding {
 /// Detects whether `raw` uses pure CRLF (`\r\n`), pure LF (`\n`), or mixed
 /// CRLF + LF endings (`LineEnding::Mixed`).
 pub fn detect_line_ending(raw: &[u8]) -> LineEnding {
-    let mut crlf = 0usize;
-    let mut bare_lf = 0usize;
-    let mut i = 0usize;
-    while i < raw.len() {
-        if raw[i] == b'\n' {
-            if i > 0 && raw[i - 1] == b'\r' {
-                crlf += 1;
+    #[cfg(target_arch = "x86_64")]
+    let (mut crlf, mut bare_lf, mut i) = crate::simd::line_ending_masks(raw);
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mut crlf, mut bare_lf, mut i) = (0, 0, 0);
+    // The vector and scalar windows both start with a predecessor byte.
+    if raw.first() == Some(&b'\n') {
+        bare_lf = 1;
+    }
+    while i + 1 < raw.len() {
+        if raw[i + 1] == b'\n' {
+            if raw[i] == b'\r' {
+                crlf = 1;
             } else {
-                bare_lf += 1;
+                bare_lf = 1;
             }
         }
         i += 1;
     }
-    if crlf > 0 && bare_lf > 0 {
-        LineEnding::Mixed
-    } else if crlf > 0 {
+    if crlf == 0 {
+        LineEnding::Lf
+    } else if bare_lf == 0 {
         LineEnding::Crlf
     } else {
-        LineEnding::Lf
+        LineEnding::Mixed
     }
 }
 
@@ -155,6 +160,15 @@ mod tests {
 
     #[test]
     fn detects_mixed_crlf_lf_and_refuses_lossy_conversion() {
+        for i in 0..=64 {
+            let mut raw = [b'x'; 82];
+            raw[i..i + 2].copy_from_slice(b"\r\n");
+            assert_eq!(detect_line_ending(&raw[..i + 1]), LineEnding::Lf);
+            assert_eq!(detect_line_ending(&raw[..i + 2]), LineEnding::Crlf);
+            assert_eq!(detect_line_ending(&raw), LineEnding::Crlf);
+            raw[i + 17] = b'\n';
+            assert_eq!(detect_line_ending(&raw), LineEnding::Mixed);
+        }
         assert_eq!(detect_line_ending(b"a\r\nb\n"), LineEnding::Mixed);
         assert_eq!(detect_line_ending(b"a\r\nb\r\nc\n"), LineEnding::Mixed);
         assert_eq!(detect_line_ending(b"a\nb\r\n"), LineEnding::Mixed);

@@ -2,12 +2,13 @@
 //! preservation and hardened atomic saves.
 
 use frn0::crlf::LineEnding;
-use frn0::editor_buf::EditorState;
+use frn0::editor_buf::{EditorState, LoadFailure};
 use frn0::input::Event;
 use frn0::path::{MAX_PATH_BYTES, strip_path_prefix};
 use frn0::sanitize::{is_valid_utf8_no_nul, trim_utf8_tail};
 use frn0::simd::count_newlines_sse2;
 
+use crate::Status;
 use crate::safe_fs::{FileId, FsError, RootDir, read_bounded};
 use crate::sys::{MmapBytes, OwnedFd};
 use crate::tree::EntryKind;
@@ -16,18 +17,16 @@ pub const PREVIEW_CAP: usize = 64 * 1024;
 const PREVIEW_PATH_OFF: usize = PREVIEW_CAP;
 const PREVIEW_ARENA_CAP: usize = PREVIEW_CAP + MAX_PATH_BYTES + 1;
 pub const EDIT_CAP: usize = 1024 * 1024;
-const SAVE_OFF: usize = EDIT_CAP;
-const SAVE_CAP: usize = EDIT_CAP + 4096;
-const ORIG_OFF: usize = SAVE_OFF + SAVE_CAP;
-const ORIG_CAP: usize = EDIT_CAP;
-const PATH_OFF: usize = ORIG_OFF + ORIG_CAP;
+const RAW_SLOT_CAP: usize = EDIT_CAP + 4096;
+const RAW0_OFF: usize = EDIT_CAP;
+const RAW1_OFF: usize = RAW0_OFF + RAW_SLOT_CAP;
+const PATH_OFF: usize = RAW1_OFF + RAW_SLOT_CAP;
 const PATH_CAP: usize = MAX_PATH_BYTES + 1;
 const XATTR_OFF: usize = PATH_OFF + PATH_CAP;
 const XATTR_CAP: usize = 128 * 1024;
 const SNAP_OFF: usize = XATTR_OFF + XATTR_CAP;
 const SNAP_CAP: usize = 128 * 1024;
 const EDITOR_ARENA_CAP: usize = SNAP_OFF + SNAP_CAP;
-const ERR_TOO_LARGE: &[u8] = b"refused: exceeds 1 MiB limit";
 
 // -----------------------------------------------------------------------------
 // Bounded Preview Arena (64 KiB)
@@ -39,7 +38,7 @@ pub enum PreviewState {
     Binary {
         total_size: u64,
     },
-    Refused(&'static [u8]),
+    Refused(usize),
     Text {
         len: usize,
         line_count: usize,
@@ -89,13 +88,18 @@ impl Preview {
 
     pub fn text(&self) -> &[u8] {
         match self.state {
-            PreviewState::Text { len, .. } => self
-                .arena
-                .as_slice()
-                .get(..len)
-                .unwrap_or_else(|| crate::bad_arena_view()),
+            PreviewState::Text { len, .. } => crate::checked_prefix(self.arena.as_slice(), len),
             _ => &[],
         }
+    }
+
+    fn decode_refusal(&mut self, err: FsError) -> usize {
+        let (out, _) = self.arena.as_mut_slice().split_at_mut(crate::ERROR_MAX);
+        err.short_msg().decode(0, out)
+    }
+
+    pub fn refusal(&self, len: usize) -> &[u8] {
+        crate::checked_prefix(self.arena.as_slice(), len)
     }
 
     pub fn load(&mut self, root: &RootDir, rel_path: &[u8], kind: EntryKind) {
@@ -103,52 +107,60 @@ impl Preview {
             // Keep the last file shown in the right pane when moving onto a folder (matching `frn`).
             return;
         }
+        self.set_path(rel_path);
+        let err = match kind {
+            EntryKind::Symlink => FsError::SymlinkBlocked,
+            EntryKind::Other => FsError::NotRegularFile,
+            _ => return self.reload(root, None),
+        };
+        self.state = PreviewState::Refused(self.decode_refusal(err));
+    }
+
+    pub fn set_path(&mut self, rel_path: &[u8]) {
         self.scroll_line = 0;
         self.path_len = frn0::copy_trunc(
             &mut self.arena.as_mut_slice()[PREVIEW_PATH_OFF..PREVIEW_PATH_OFF + MAX_PATH_BYTES],
             rel_path,
         );
-        match kind {
-            EntryKind::Symlink => self.state = PreviewState::Refused(FsError::SymlinkBlocked.short_msg()),
-            EntryKind::Other => self.state = PreviewState::Refused(FsError::NotRegularFile.short_msg()),
-            _ => self.reload(root),
-        }
     }
 
-    /// Reads the regular file at the stored path again (same path, fresh content).
+    /// Only a freshly committed editor has a verified snapshot of the requested file.
     #[inline(never)]
-    pub fn reload(&mut self, root: &RootDir) {
-        let mut id = FileId::zeroed();
-        self.state = match root.open_regular_file(self.rel_path(), &mut id) {
-            Err(e) => PreviewState::Refused(e.short_msg()),
-            Ok(fd) => match read_bounded(fd.raw(), &mut self.arena.as_mut_slice()[..PREVIEW_CAP]) {
-                Err(e) => PreviewState::Refused(e.short_msg()),
-                Ok(n) => {
-                    let raw = &self.arena.as_slice()[..n];
-                    let valid_len = trim_utf8_tail(raw, id.size > n as u64);
-                    let slice = &raw[..valid_len];
-                    if !is_valid_utf8_no_nul(slice) {
-                        PreviewState::Binary {
-                            total_size: id.size,
-                        }
-                    } else {
-                        let lc = if slice.is_empty() {
-                            0
-                        } else {
-                            count_newlines_sse2(slice) + usize::from(slice.last() != Some(&b'\n'))
-                        };
-                        if self.scroll_line >= lc {
-                            self.scroll_line = lc.saturating_sub(1);
-                        }
-                        PreviewState::Text {
-                            len: valid_len,
-                            line_count: lc,
-                            total_size: id.size,
-                            partial: id.size > n as u64,
-                        }
-                    }
+    pub fn reload(&mut self, root: &RootDir, fresh: Option<&Editor>) {
+        let (n, total_size) = if let Some(ed) = fresh {
+            let raw = ed.orig_bytes();
+            let n = raw.len().min(PREVIEW_CAP);
+            let (dst, _) = self.arena.as_mut_slice().split_at_mut(n);
+            dst.copy_from_slice(crate::checked_prefix(raw, n));
+            (n, ed.file_id.size)
+        } else {
+            let mut id = FileId::zeroed();
+            let file = root.open_regular_file(self.rel_path(), &mut id);
+            let dst = &mut self.arena.as_mut_slice()[..PREVIEW_CAP];
+            match file.and_then(|fd| read_bounded(fd.raw(), dst)) {
+                Ok(n) => (n, id.size),
+                Err(e) => {
+                    self.state = PreviewState::Refused(self.decode_refusal(e));
+                    return;
                 }
-            },
+            }
+        };
+        let raw = crate::checked_prefix(self.arena.as_slice(), n);
+        let partial = total_size > n as u64;
+        let len = trim_utf8_tail(raw, partial);
+        let slice = crate::checked_prefix(raw, len);
+        self.state = if fresh.is_none() && !is_valid_utf8_no_nul(slice) {
+            PreviewState::Binary { total_size }
+        } else {
+            let tail = slice.last().is_some_and(|&b| b != b'\n');
+            let line_count = count_newlines_sse2(slice) + usize::from(tail);
+            self.scroll_line = self.scroll_line.min(line_count.saturating_sub(1));
+            PreviewState::Text {
+                len,
+                line_count,
+                total_size,
+                partial,
+            }
         };
     }
 }
@@ -165,12 +177,40 @@ pub struct Editor {
     arena: MmapBytes<EDITOR_ARENA_CAP>,
     path_len: usize,
     orig_len: usize,
+    // Flip only after a committed load or a verified save. Start with slot 1 free.
+    orig_slot: bool,
+    // The event loop flushes paste before reusing the work slot for anything else.
+    paste_len: usize,
     pub state: EditorState,
     pub file_id: FileId,
 }
 
+struct Buffers<'a> {
+    text: &'a mut [u8],
+    orig: &'a [u8],
+    work: &'a mut [u8],
+    path: &'a mut [u8],
+    aux: &'a mut [u8],
+}
+
+#[inline(always)]
+fn buffers(arena: &mut MmapBytes<EDITOR_ARENA_CAP>, orig_slot: bool) -> Buffers<'_> {
+    let (text, rest) = arena.as_mut_slice().split_at_mut(EDIT_CAP);
+    let (a, rest) = rest.split_at_mut(RAW_SLOT_CAP);
+    let (b, rest) = rest.split_at_mut(RAW_SLOT_CAP);
+    let (path, aux) = rest.split_at_mut(PATH_CAP);
+    let (orig, work) = if orig_slot { (b, a) } else { (a, b) };
+    Buffers {
+        text,
+        orig,
+        work,
+        path,
+        aux,
+    }
+}
+
 pub enum SaveErr {
-    Msg(&'static [u8]),
+    Msg(Status),
     FatalSigMask,
 }
 
@@ -181,21 +221,16 @@ impl Editor {
             arena: MmapBytes::alloc(),
             path_len: 0,
             orig_len: 0,
+            orig_slot: false,
+            paste_len: 0,
             state: EditorState::new(),
             file_id: FileId::zeroed(),
         }
     }
 
-    #[inline]
-    fn text_slice(&self) -> &[u8] {
-        &self.arena.as_slice()[..EDIT_CAP]
-    }
-
+    #[inline(never)]
     pub fn text(&self) -> &[u8] {
-        self.arena
-            .as_slice()
-            .get(..self.state.len)
-            .unwrap_or_else(|| crate::bad_arena_view())
+        crate::checked_prefix(self.arena.as_slice(), self.state.len)
     }
 
     pub fn rel_path(&self) -> &[u8] {
@@ -209,11 +244,16 @@ impl Editor {
         basename_of(self.rel_path())
     }
 
+    fn orig_bytes(&self) -> &[u8] {
+        let start = if self.orig_slot { RAW1_OFF } else { RAW0_OFF };
+        &self.arena.as_slice()[start..start + self.orig_len]
+    }
+
     pub fn line_ending(&self) -> LineEnding {
         self.state.line_ending
     }
 
-    /// Reads and validates a pinned regular file into `SAVE_OFF` via `pread64(0)`.
+    /// Reads and validates a pinned regular file in the idle raw slot.
     /// When `commit == false`, validates non-destructively without modifying any open/dirty document.
     #[inline(never)]
     pub fn load_or_validate_fd(
@@ -223,38 +263,38 @@ impl Editor {
         fd: &OwnedFd,
         id: &FileId,
         commit: bool,
-    ) -> Result<(), &'static [u8]> {
+    ) -> Result<(), Status> {
         if commit && (rel_path.is_empty() || rel_path.len() > MAX_PATH_BYTES) {
             return Err(FsError::InvalidPath.short_msg());
         }
         if id.size > EDIT_CAP as u64 {
-            return Err(ERR_TOO_LARGE);
+            return Err(Status::OVERSIZE);
         }
-        let arena = self.arena.as_mut_slice();
-        let n = read_bounded(fd.raw(), &mut arena[SAVE_OFF..SAVE_OFF + EDIT_CAP + 1])
-            .map_err(|e| e.short_msg())?;
+        let b = buffers(&mut self.arena, self.orig_slot);
+        let n = read_bounded(fd.raw(), &mut b.work[..EDIT_CAP + 1]).map_err(|e| e.short_msg())?;
         if n > EDIT_CAP {
-            return Err(ERR_TOO_LARGE);
+            return Err(Status::OVERSIZE);
         }
         let mut post_id = FileId::zeroed();
         root.stat_fd_into(fd.raw(), &mut post_id).map_err(|e| e.short_msg())?;
         if !post_id.same_version(id) || post_id.size != n as u64 {
-            return Err(b"file changed while loading");
+            return Err(Status::CHANGED);
         }
-        let (text_buf, rest) = arena.split_at_mut(SAVE_OFF);
-        self.state.load_raw_opt(&rest[..n], text_buf, commit)?;
+        self.state.try_load_raw(crate::checked_prefix(b.work, n), b.text, commit).map_err(|e| match e {
+            LoadFailure::Binary => Status::BINARY,
+            LoadFailure::Mixed => Status::MIXED,
+            LoadFailure::Exceeds => Status::EXCEEDS,
+        })?;
         if !commit {
             return Ok(());
         }
-        frn0::copy_within_bytes(arena, SAVE_OFF..SAVE_OFF + n, ORIG_OFF);
-        self.path_len = frn0::copy_trunc(&mut arena[PATH_OFF..PATH_OFF + MAX_PATH_BYTES], rel_path);
-        self.orig_len = n;
-        self.file_id = post_id;
+        self.path_len = frn0::copy_trunc(b.path, rel_path);
+        self.commit_original(n, post_id);
         Ok(())
     }
 
     #[inline(never)]
-    pub fn load_file(&mut self, root: &RootDir, rel_path: &[u8]) -> Result<(), &'static [u8]> {
+    pub fn load_file(&mut self, root: &RootDir, rel_path: &[u8]) -> Result<(), Status> {
         if rel_path.is_empty() || rel_path.len() > MAX_PATH_BYTES {
             return Err(FsError::InvalidPath.short_msg());
         }
@@ -265,35 +305,33 @@ impl Editor {
         self.load_or_validate_fd(root, rel_path, &fd, &id, true)
     }
 
-    pub fn save(&mut self, root: &RootDir) -> Result<(&'static [u8], bool), SaveErr> {
+    #[inline(never)]
+    fn commit_original(&mut self, len: usize, id: FileId) {
+        self.orig_slot = !self.orig_slot;
+        self.orig_len = len;
+        self.file_id = id;
+        self.paste_len = 0;
+        self.state.dirty = false;
+    }
+
+    pub fn save(&mut self, root: &RootDir) -> Result<(Status, bool), SaveErr> {
         if !self.state.loaded {
-            return Err(SaveErr::Msg(b"no file open"));
+            return Err(SaveErr::Msg(Status::NOFILE));
         }
-        let arena = self.arena.as_mut_slice();
-        let (text_buf, rest) = arena.split_at_mut(SAVE_OFF);
+        let b = buffers(&mut self.arena, self.orig_slot);
+        let orig = crate::checked_prefix(b.orig, self.orig_len);
+        let path = crate::checked_prefix(b.path, self.path_len);
         // Enforce 1 MiB limit on the final CRLF-expanded on-disk payload.
-        let Some(ser_len) = self.state.serialize(text_buf, &mut rest[..EDIT_CAP]) else {
-            return Err(SaveErr::Msg(ERR_TOO_LARGE));
+        let Some(ser_len) = self.state.serialize(b.text, &mut b.work[..EDIT_CAP]) else {
+            return Err(SaveErr::Msg(Status::OVERSIZE));
         };
-        let (ro, rw) = arena.split_at_mut(XATTR_OFF);
-        let (xattr_buf, snap_buf) = rw.split_at_mut(XATTR_CAP);
+        let (attrs, snap) = b.aux.split_at_mut(XATTR_CAP);
+        let data = crate::checked_prefix(b.work, ser_len);
         let mut new_id = FileId::zeroed();
-        let res = root.atomic_save(
-            &ro[PATH_OFF..PATH_OFF + self.path_len],
-            &self.file_id,
-            &ro[ORIG_OFF..ORIG_OFF + self.orig_len],
-            &ro[SAVE_OFF..SAVE_OFF + ser_len],
-            xattr_buf,
-            snap_buf,
-            &mut new_id,
-        );
-        match res {
+        match root.atomic_save(path, &self.file_id, orig, data, attrs, snap, &mut new_id) {
             Ok(outcome) => {
-                frn0::copy_within_bytes(arena, SAVE_OFF..SAVE_OFF + ser_len, ORIG_OFF);
-                self.orig_len = ser_len;
-                self.file_id = new_id;
-                self.state.dirty = false;
-                Ok((outcome.note.unwrap_or(b"saved"), outcome.has_warning))
+                self.commit_original(ser_len, new_id);
+                Ok((outcome.note, outcome.has_warning))
             }
             Err(FsError::FatalSigMask) => Err(SaveErr::FatalSigMask),
             Err(e) => Err(SaveErr::Msg(e.short_msg())),
@@ -305,6 +343,7 @@ impl Editor {
         self.file_id = FileId::zeroed();
         self.path_len = 0;
         self.orig_len = 0;
+        self.paste_len = 0;
     }
 
     /// Updates `rel_path` after renaming the open file or one of its ancestor directories.
@@ -318,22 +357,11 @@ impl Editor {
         let Some(suffix) = strip_path_prefix(self.rel_path(), old_rel) else {
             return;
         };
-        let (is_exact, suffix_len) = (suffix.is_empty(), suffix.len());
-        let new_len = new_rel.len() + suffix_len;
-        if new_len > MAX_PATH_BYTES {
+        let is_exact = suffix.is_empty();
+        let path = &mut self.arena.as_mut_slice()[PATH_OFF..PATH_OFF + MAX_PATH_BYTES];
+        if !frn0::replace_range(path, &mut self.path_len, 0, old_rel.len(), new_rel) {
             return;
         }
-        let arena = self.arena.as_mut_slice();
-        frn0::copy_trunc(&mut arena[SAVE_OFF..], new_rel);
-        if suffix_len > 0 {
-            frn0::copy_within_bytes(
-                arena,
-                PATH_OFF + old_rel.len()..PATH_OFF + self.path_len,
-                SAVE_OFF + new_rel.len(),
-            );
-        }
-        frn0::copy_within_bytes(arena, SAVE_OFF..SAVE_OFF + new_len, PATH_OFF);
-        self.path_len = new_len;
         if is_exact {
             if let Some((sec, nsec)) = ctime_update {
                 self.file_id.ctime_sec = sec;
@@ -355,49 +383,34 @@ impl Editor {
         if !self.state.loaded {
             return true;
         }
-        let arena = self.arena.as_mut_slice();
-        let sep = usize::from(old_root.last() != Some(&b'/'));
-        let full_len = old_root.len() + sep + self.path_len;
-        if full_len > SAVE_CAP {
+        let Buffers { work, path, .. } = buffers(&mut self.arena, self.orig_slot);
+        let mut full = frn0::BufCursor::new(work, RAW_SLOT_CAP);
+        full.push(old_root);
+        if old_root.last() != Some(&b'/') {
+            full.push(b"/");
+        }
+        full.push(crate::checked_prefix(path, self.path_len));
+        let Some(len) = full.finish() else {
             return false;
-        }
-        frn0::copy_trunc(&mut arena[SAVE_OFF..], old_root);
-        if sep == 1 {
-            arena[SAVE_OFF + old_root.len()] = b'/';
-        }
-        frn0::copy_within_bytes(
-            arena,
-            PATH_OFF..PATH_OFF + self.path_len,
-            SAVE_OFF + old_root.len() + sep,
-        );
-
-        let full = &arena[SAVE_OFF..SAVE_OFF + full_len];
-        let under = if new_root_path == b"/" { &b""[..] } else { new_root_path };
-        let rel_start = match strip_path_prefix(full, under) {
-            Some(rest) if rest.len() > 1 => full_len - rest.len() + 1,
-            _ => return false,
         };
-        let new_rel_len = full_len - rel_start;
-        if new_rel_len == 0 || new_rel_len > MAX_PATH_BYTES {
+        let under = if new_root_path == b"/" { &b""[..] } else { new_root_path };
+        let Some([b'/', rel @ ..]) = strip_path_prefix(crate::checked_prefix(work, len), under) else {
             return false;
-        }
+        };
         let mut st = FileId::zeroed();
-        if new_root.stat_rel_into(&arena[SAVE_OFF + rel_start..SAVE_OFF + full_len], &mut st).is_err()
+        if rel.is_empty()
+            || rel.len() > MAX_PATH_BYTES
+            || new_root.stat_rel_into(rel, &mut st).is_err()
             || !st.same_inode(&self.file_id)
         {
             return false;
         }
-        frn0::copy_within_bytes(arena, SAVE_OFF + rel_start..SAVE_OFF + full_len, PATH_OFF);
-        self.path_len = new_rel_len;
+        self.path_len = frn0::copy_trunc(path, rel);
         true
     }
 
     pub fn line_count(&self) -> usize {
-        self.state.line_count(self.text_slice())
-    }
-
-    pub fn cursor_line_col(&self) -> (usize, usize) {
-        self.state.cursor_line_col(self.text_slice())
+        self.state.lines
     }
 
     pub fn set_cursor(&mut self, pos: usize) {
@@ -410,15 +423,21 @@ impl Editor {
         s.goto_line_col(&self.arena.as_slice()[..EDIT_CAP], line_1, col_1);
     }
 
-    pub fn ensure_cursor_visible(&mut self, view_rows: usize, text_cols: usize) {
+    pub fn ensure_cursor_visible(&mut self, view_rows: usize, text_cols: usize) -> (usize, usize) {
         let s = &mut self.state;
-        s.ensure_cursor_visible(&self.arena.as_slice()[..EDIT_CAP], view_rows, text_cols);
+        s.ensure_cursor_visible(&self.arena.as_slice()[..EDIT_CAP], view_rows, text_cols)
+    }
+
+    pub fn flush_paste(&mut self) -> bool {
+        let b = buffers(&mut self.arena, self.orig_slot);
+        self.state.flush_paste(b.text, b.work, &mut self.paste_len)
     }
 
     #[inline(never)]
     pub fn handle_key(&mut self, ev: Event, page: isize) -> Result<bool, ()> {
         let s = &mut self.state;
-        let buf = &mut self.arena.as_mut_slice()[..EDIT_CAP];
+        let b = buffers(&mut self.arena, self.orig_slot);
+        let buf = b.text;
         let mut edited = false;
         match ev {
             Event::Left | Event::Right => s.move_h(buf, ev == Event::Right),
@@ -439,10 +458,13 @@ impl Editor {
                     }
                     _ => return Ok(false),
                 };
-                if !s.insert_char(buf, ch) {
+                edited = match ev {
+                    Event::PasteChar(_) => s.queue_paste(EDIT_CAP, b.work, &mut self.paste_len, ch),
+                    _ => s.insert_char(buf, ch),
+                };
+                if !edited {
                     return Err(());
                 }
-                edited = true;
             }
             _ => {}
         }

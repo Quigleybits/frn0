@@ -69,38 +69,32 @@ const WIDE_WIDTH_DELTA: &[u8] = &[
     0xFF, 0x03,
 ];
 
-#[inline]
-fn read_varint(table: &[u8], i: &mut usize) -> u32 {
-    let mut val = 0u32;
-    let mut shift = 0u32;
-    while *i < table.len() {
-        let b = table[*i];
-        *i += 1;
-        val |= ((b & 0x7F) as u32) << shift;
-        if (b & 0x80) == 0 {
-            break;
-        }
-        shift += 7;
-    }
-    val
-}
+const CJK_UNIFIED_IDEOGRAPHS: core::ops::RangeInclusive<u32> = 0x4E00..=0x9FFF;
 
 #[inline(never)]
-pub(crate) fn contains_delta(cp: u32, table: &[u8]) -> bool {
-    let mut i = 0usize;
-    let mut prev = 0u32;
-    while i < table.len() {
-        let head = read_varint(table, &mut i);
-        let start = prev + (head >> 3);
-        if cp < start {
-            return false;
+pub(crate) fn contains_delta(mut cp: u32, table: &[u8]) -> bool {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    let mut spill = false; // After tag 7, the next value counts points beyond the first eight.
+    for &b in table {
+        val |= ((b & 0x7F) as u32) << shift;
+        if b >= 0x80 {
+            shift += 7;
+            continue;
         }
-        let tag = head & 7;
-        let end = start + if tag == 7 { 7 + read_varint(table, &mut i) } else { tag };
-        if cp <= end {
-            return true;
+        if spill {
+            spill = false;
+            if cp < val { return true; }
+            cp -= val;
+        } else {
+            let (gap, tag) = (val >> 3, val & 7);
+            if cp < gap { return false; }
+            cp -= gap;
+            if cp <= tag { return true; }
+            cp -= tag + 1;
+            spill = tag == 7;
         }
-        prev = end + 1;
+        (val, shift) = (0, 0);
     }
     false
 }
@@ -110,11 +104,17 @@ pub(crate) fn contains_delta(cp: u32, table: &[u8]) -> bool {
 #[inline(never)]
 pub fn char_display_width(ch: char) -> usize {
     let cp = ch as u32;
-    if cp >= 0x20 && cp < 0x7F {
+    if cp < 0x20 {
+        return 0;
+    }
+    if cp < 0x7F {
         return 1;
     }
-    if cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) {
+    if cp < 0xA0 {
         return 0;
+    }
+    if CJK_UNIFIED_IDEOGRAPHS.contains(&cp) {
+        return 2;
     }
     if cp == 0x17D8 {
         return 3;

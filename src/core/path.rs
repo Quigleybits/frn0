@@ -312,7 +312,7 @@ pub fn resolve_lexical_target(base_dir: &[u8], link_target: &[u8], out: &mut [u8
         return None;
     }
     let cap = out.len().min(MAX_PATH_BYTES);
-    let mut pos = 0usize;
+    let mut c = crate::BufCursor::new(out, cap);
     let sources: [&[u8]; 2] = if link_target[0] == b'/' {
         [link_target, b""]
     } else {
@@ -325,32 +325,16 @@ pub fn resolve_lexical_target(base_dir: &[u8], link_target: &[u8], out: &mut [u8
                 continue;
             }
             if comp == b".." {
-                while pos > 0 && out[pos - 1] != b'/' {
-                    pos -= 1;
-                }
-                if pos > 0 {
-                    pos -= 1;
-                }
+                c.pop_path_component();
                 continue;
             }
-            let need = pos.checked_add(1)?.checked_add(comp.len())?;
-            if need > cap {
-                return None;
-            }
-            out[pos] = b'/';
-            pos += 1;
-            out[pos..pos + comp.len()].copy_from_slice(comp);
-            pos += comp.len();
+            if comp.len() >= cap - c.pos() { return None; }
+            c.push(b"/");
+            c.push(comp);
         }
     }
-    if pos == 0 {
-        if cap == 0 {
-            return None;
-        }
-        out[0] = b'/';
-        pos = 1;
-    }
-    Some(pos)
+    if c.pos() == 0 { c.push(b"/"); }
+    c.finish()
 }
 
 /// Boundary-aware path containment check: returns true if `candidate` equals

@@ -69,13 +69,18 @@ pub fn is_valid_utf8_no_nul(mut bytes: &[u8]) -> bool {
         if b == 0 {
             return false;
         }
-        if b < 0x80 {
-            bytes = &bytes[1..];
-        } else if let Some((_, blen)) = decode_utf8(bytes) {
-            bytes = &bytes[blen..];
+        let len = if b < 0x80 {
+            // Unlike display text, all ASCII controls except NUL are legal here.
+            crate::simd::ascii_prefix(bytes, 1, 0x7f)
+        } else if let Some((_, len)) = decode_utf8(bytes) {
+            len
         } else {
             return false;
-        }
+        };
+        let Some(rest) = bytes.get(len..) else {
+            return false;
+        };
+        bytes = rest;
     }
     true
 }
@@ -206,37 +211,58 @@ pub fn sanitize_line<F>(bytes: &[u8], max_cols: usize, mut emit: F) -> usize
 where
     F: FnMut(&[u8]),
 {
-    visit_line_window_dyn(bytes, 0, max_cols, usize::MAX, 0, 0, &mut |chunk, _| emit(chunk))
+    visit_line_window_dyn(bytes, 0, max_cols, usize::MAX, 0, 0, &mut |chunk, _| {
+        emit(chunk)
+    })
 }
 
 /// Computes the exact sanitized display column width of a single line slice
 /// (matching `sanitize_line` column accounting for cursor alignment).
 pub fn sanitized_display_cols(bytes: &[u8]) -> usize {
-    visit_line_window_dyn(bytes, 0, usize::MAX, usize::MAX, 0, 0, &mut |_, _| {})
+    line_prefix(bytes, usize::MAX).1
 }
 
 /// Maps a 0-based display column `target_col` on a single line slice (without `\r`/`\n`)
 /// to a UTF-8 char-boundary byte offset in `0..=line.len()`, respecting 4-space tab stops
 /// and exact Unicode display widths.
+pub fn byte_offset_for_display_col(line: &[u8], target_col: usize) -> usize {
+    line_prefix(line, target_col).0
+}
+
+const SPACES: &[u8; 4] = b"    ";
+
+/// Decode one unit or group at most `ascii_limit` printable ASCII cells.
+/// A zero limit disables grouping, so a cursor gets its own unit and
+/// column lookup can still consume trailing combining marks.
 #[inline(never)]
-pub fn byte_offset_for_display_col(mut line: &[u8], target_col: usize) -> usize {
-    let mut col = 0usize;
-    let mut rel = 0usize;
-    while let Some(&b) = line.first() {
-        let (blen, w) = if b == b'\t' {
-            (1, 4 - (col & 3))
-        } else {
-            let (_, blen, w) = decode_display_unit(line);
-            (blen, w)
-        };
-        if w > 0 && col + w > target_col {
+fn line_unit(rest: &[u8], col: usize, ascii_limit: usize) -> (&[u8], usize, usize) {
+    if ascii_limit > 0 && (0x20..=0x7E).contains(&rest[0]) {
+        let n = find_unsafe_byte_sse2(&rest[..rest.len().min(ascii_limit)]);
+        (&rest[..n], n, n)
+    } else if rest[0] == b'\t' {
+        (SPACES, 1, 4 - (col & 3))
+    } else {
+        decode_display_unit(rest)
+    }
+}
+
+/// Byte length and width of the longest prefix fitting in `target_col` cells.
+/// Consume zero-width marks even at the boundary. A straddling tab or wide
+/// glyph stays in the remainder so the renderer can clip it.
+#[inline(never)]
+fn line_prefix(line: &[u8], target_col: usize) -> (usize, usize) {
+    let mut col = 0;
+    let mut rest = line;
+    while !rest.is_empty() {
+        let remaining = target_col - col;
+        let (_, blen, w) = line_unit(rest, col, remaining);
+        if w > remaining {
             break;
         }
         col += w;
-        rel += blen;
-        line = line.get(blen..).unwrap_or(b"");
+        rest = &rest[blen..];
     }
-    rel
+    (line.len() - rest.len(), col)
 }
 
 /// Sanitizes a text selection into `out` (capped at `MAX_OSC52_BYTES`):
@@ -275,9 +301,15 @@ pub fn visit_line_window<F>(
 where
     F: FnMut(&[u8], bool),
 {
-    visit_line_window_dyn(line, scroll_x, max_cols, cursor_rel, 0, 0, &mut |chunk, st| {
-        emit(chunk, st == LINE_STYLE_CURSOR)
-    })
+    visit_line_window_dyn(
+        line,
+        scroll_x,
+        max_cols,
+        cursor_rel,
+        0,
+        0,
+        &mut |chunk, st| emit(chunk, st == LINE_STYLE_CURSOR),
+    )
 }
 
 /// Single-pass sanitized line renderer with optional byte selection range `[sel_a, sel_b)`.
@@ -294,7 +326,9 @@ pub fn visit_line_window_sel<F>(
 where
     F: FnMut(&[u8], u8),
 {
-    visit_line_window_dyn(line, scroll_x, max_cols, cursor_rel, sel_a, sel_b, &mut emit)
+    visit_line_window_dyn(
+        line, scroll_x, max_cols, cursor_rel, sel_a, sel_b, &mut emit,
+    )
 }
 
 #[inline(never)]
@@ -325,68 +359,57 @@ fn visit_line_window_dyn(
     sel_b: usize,
     emit: &mut dyn FnMut(&[u8], u8),
 ) -> usize {
-    const SPACES: &[u8; 4] = b"    ";
     if max_cols == 0 {
         return 0;
     }
-    let (sel_a, sel_b) = if sel_a < sel_b { (sel_a, sel_b) } else { (0, 0) };
+    let (sel_a, sel_b) = if sel_a < sel_b {
+        (sel_a, sel_b)
+    } else {
+        (0, 0)
+    };
     let cur_rel = resolve_cursor_base(line, cursor_rel);
-    let mut col = 0usize;
+    // Hidden bases cannot receive visible marks or carry a cursor style.
+    let (mut off, mut col) = if scroll_x == 0 {
+        (0, 0)
+    } else {
+        line_prefix(line, scroll_x)
+    };
+    let mut rest = &line[off..];
     let mut emitted = 0usize;
     let mut combining_run = 0u8;
     let mut cur_cluster = false;
-    let mut off = 0usize;
-    let mut rest = line;
 
     while !rest.is_empty() {
-        let b = rest[0];
         let at_cur = off == cur_rel;
+        if !at_cur && emitted == max_cols {
+            break;
+        }
         let in_sel = off >= sel_a && off < sel_b;
-        let st = if at_cur {
-            LINE_STYLE_CURSOR
-        } else if in_sel {
+        let text_style = if in_sel {
             LINE_STYLE_SEL
         } else {
             LINE_STYLE_TEXT
         };
-
-        // SSE2 fast path for safe printable ASCII runs inside the visible window.
-        if !at_cur && col >= scroll_x {
-            if emitted >= max_cols {
-                break;
-            }
-            let safe = find_unsafe_byte_sse2(rest);
-            if safe > 0 {
-                let mut take = safe.min(max_cols - emitted);
-                if cur_rel > off {
-                    take = take.min(cur_rel - off);
-                }
-                if off < sel_a {
-                    take = take.min(sel_a - off);
-                } else if off < sel_b {
-                    take = take.min(sel_b - off);
-                }
-                let (head, tail) = rest.split_at(take);
-                emit(head, st);
-                col += take;
-                emitted += take;
-                combining_run = 0;
-                cur_cluster = false;
-                off += take;
-                rest = tail;
-                continue;
-            }
-        }
-
-        let is_tab = b == b'\t';
-        let (slice, blen, w) = if is_tab {
-            (&SPACES[..], 1, 4 - (col & 3))
+        let st = if at_cur {
+            LINE_STYLE_CURSOR
         } else {
-            decode_display_unit(rest)
+            text_style
         };
 
+        // Bound the scan itself by the viewport and the next style change.
+        let mut limit = max_cols - emitted;
+        if cur_rel >= off {
+            limit = limit.min(cur_rel - off);
+        }
+        if off < sel_a {
+            limit = limit.min(sel_a - off);
+        } else if off < sel_b {
+            limit = limit.min(sel_b - off);
+        }
+        let is_tab = rest[0] == b'\t';
+        let (slice, blen, w) = line_unit(rest, col, limit);
         if w == 0 {
-            if col >= scroll_x && emitted > 0 && combining_run < MAX_COMBINING_MARKS {
+            if emitted > 0 && combining_run < MAX_COMBINING_MARKS {
                 emit(slice, if cur_cluster { LINE_STYLE_CURSOR } else { st });
                 combining_run += 1;
             }
@@ -394,29 +417,27 @@ fn visit_line_window_dyn(
             if emitted >= max_cols {
                 break;
             }
-            if col + w > scroll_x {
-                if is_tab || col < scroll_x {
-                    let skip = scroll_x.saturating_sub(col);
-                    let mut rem = (w - skip).min(max_cols - emitted).min(4);
-                    if at_cur && skip == 0 && rem > 0 {
-                        emit(b" ", LINE_STYLE_CURSOR);
-                        emitted += 1;
-                        rem -= 1;
-                    }
-                    if rem > 0 {
-                        emit(&SPACES[..rem], if in_sel { LINE_STYLE_SEL } else { LINE_STYLE_TEXT });
-                        emitted += rem;
-                    }
-                } else {
-                    if emitted + w > max_cols {
-                        break;
-                    }
-                    emit(slice, st);
-                    emitted += w;
+            if is_tab || col < scroll_x {
+                let skip = scroll_x.saturating_sub(col);
+                let mut rem = (w - skip).min(max_cols - emitted).min(4);
+                if at_cur && skip == 0 && rem > 0 {
+                    emit(b" ", LINE_STYLE_CURSOR);
+                    emitted += 1;
+                    rem -= 1;
                 }
-                combining_run = 0;
-                cur_cluster = at_cur && !is_tab;
+                if rem > 0 {
+                    emit(&SPACES[..rem], text_style);
+                    emitted += rem;
+                }
+            } else {
+                if emitted + w > max_cols {
+                    break;
+                }
+                emit(slice, st);
+                emitted += w;
             }
+            combining_run = 0;
+            cur_cluster = at_cur && !is_tab;
             col += w;
         }
         off += blen;
@@ -446,7 +467,25 @@ mod tests {
     fn run_sanitize(input: &[u8], max_cols: usize) -> (String, usize) {
         let mut out = Vec::new();
         let cols = sanitize_line(input, max_cols, |s| out.extend_from_slice(s));
-        (String::from_utf8(out).expect("sanitizer output must be valid UTF-8"), cols)
+        (
+            String::from_utf8(out).expect("sanitizer output must be valid UTF-8"),
+            cols,
+        )
+    }
+
+    #[test]
+    fn validation_matches_utf8_and_nul_check_across_blocks() {
+        for i in 0..=64 {
+            let mut buf = [b'x'; 81];
+            for b in 0..=255 {
+                buf[i] = b;
+                assert_eq!(is_valid_utf8_no_nul(&buf), (1..128).contains(&b));
+            }
+            let text = "é界🌳".as_bytes();
+            buf[i..i + text.len()].copy_from_slice(text);
+            assert!(is_valid_utf8_no_nul(&buf));
+            assert!(!is_valid_utf8_no_nul(&buf[..i + text.len() - 1]));
+        }
     }
 
     #[test]
@@ -465,7 +504,10 @@ mod tests {
         assert_eq!(s, "x?y?z??w");
 
         // Zero-width & invisible formatters
-        let (s, _) = run_sanitize("a\u{200B}\u{200C}\u{200D}\u{2060}\u{2064}\u{FEFF}b".as_bytes(), 80);
+        let (s, _) = run_sanitize(
+            "a\u{200B}\u{200C}\u{200D}\u{2060}\u{2064}\u{FEFF}b".as_bytes(),
+            80,
+        );
         assert_eq!(s, "a??????b");
 
         // Unicode tag characters U+E0000..=U+E007F
@@ -510,7 +552,10 @@ mod tests {
 
         // trim_utf8_tail preserves split UTF-8 at read boundary
         let full = "hello ✅".as_bytes();
-        assert_eq!(trim_utf8_tail(&full[..full.len() - 1], true), full.len() - 3);
+        assert_eq!(
+            trim_utf8_tail(&full[..full.len() - 1], true),
+            full.len() - 3
+        );
     }
 
     #[test]
@@ -544,6 +589,174 @@ mod tests {
         assert_eq!(cols, 8);
     }
 
+    // Original scalar traversal. Compare styles byte by byte so a run and
+    // individually emitted characters are equivalent.
+    fn scalar_window(
+        line: &[u8],
+        left: usize,
+        limit: usize,
+        cursor: usize,
+        a: usize,
+        b: usize,
+        out: &mut Vec<(u8, u8)>,
+    ) -> usize {
+        let cursor = resolve_cursor_base(line, cursor);
+        let (mut col, mut used, mut pos) = (0, 0, 0);
+        let (mut marks, mut cursor_base) = (0, false);
+        while pos < line.len() {
+            let at_cursor = pos == cursor;
+            if !at_cursor && used == limit {
+                break;
+            }
+            let style = if (a..b).contains(&pos) {
+                LINE_STYLE_SEL
+            } else {
+                LINE_STYLE_TEXT
+            };
+            let tab = line[pos] == b'\t';
+            let (bytes, len, width) = if tab {
+                (b"    ".as_slice(), 1, 4 - col % 4)
+            } else {
+                decode_display_unit(&line[pos..])
+            };
+            if width == 0 {
+                if used > 0 && marks < MAX_COMBINING_MARKS {
+                    let st = if cursor_base || at_cursor {
+                        LINE_STYLE_CURSOR
+                    } else {
+                        style
+                    };
+                    out.extend(bytes.iter().map(|&byte| (byte, st)));
+                    marks += 1;
+                }
+            } else if used == limit {
+                break;
+            } else if col + width > left {
+                if tab || col < left {
+                    for x in col.max(left)..col + width {
+                        if used == limit {
+                            break;
+                        }
+                        out.push((
+                            b' ',
+                            if at_cursor && x == col {
+                                LINE_STYLE_CURSOR
+                            } else {
+                                style
+                            },
+                        ));
+                        used += 1;
+                    }
+                } else {
+                    if used + width > limit {
+                        break;
+                    }
+                    let st = if at_cursor { LINE_STYLE_CURSOR } else { style };
+                    out.extend(bytes.iter().map(|&byte| (byte, st)));
+                    used += width;
+                }
+                marks = 0;
+                cursor_base = at_cursor && !tab;
+            }
+            col += width;
+            pos += len;
+        }
+        if col >= left && used < limit {
+            if cursor == line.len() {
+                out.push((b' ', LINE_STYLE_CURSOR));
+                used += 1;
+            } else if a < b && b > line.len() {
+                out.push((b' ', LINE_STYLE_SEL));
+                used += 1;
+            }
+        }
+        used
+    }
+
+    fn scalar_offset(line: &[u8], target: usize) -> usize {
+        let (mut pos, mut col) = (0, 0);
+        while pos < line.len() {
+            let (_, len, width) = decode_display_unit(&line[pos..]);
+            col += if line[pos] == b'\t' {
+                4 - col % 4
+            } else {
+                width
+            };
+            if col > target {
+                break;
+            }
+            pos += len;
+        }
+        pos
+    }
+
+    #[test]
+    fn ascii_runs_match_scalar_windows_widths_and_offsets() {
+        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+        for split in 0..=34 {
+            for suffix in [
+                b"".as_slice(),
+                "\u{301}x".as_bytes(),
+                "\u{301}\u{323}\u{302}x".as_bytes(),
+                "界e\u{301}".as_bytes(),
+                b"\t ~",
+                b"\x00\x1bX",
+                b"\x7f~",
+                "\u{9b}X".as_bytes(),
+                "\u{202e}X".as_bytes(),
+                b"\x80\xcc\x81\xffX\xe2\x80",
+            ] {
+                let mut data = vec![b'e'; split];
+                data.extend_from_slice(suffix);
+                let line = data.as_slice();
+                expected.clear();
+                let cols = scalar_window(line, 0, usize::MAX, usize::MAX, 0, 0, &mut expected);
+                assert_eq!(sanitized_display_cols(line), cols, "{line:?}");
+                for left in 0..=cols + 2 {
+                    assert_eq!(
+                        byte_offset_for_display_col(line, left),
+                        scalar_offset(line, left),
+                        "{line:?} left={left}"
+                    );
+                    for limit in [0, 1, 2, 5, 16, 32, 80] {
+                        let mut check = |cursor, a, b| {
+                            expected.clear();
+                            actual.clear();
+                            let want =
+                                scalar_window(line, left, limit, cursor, a, b, &mut expected);
+                            let got = visit_line_window_dyn(
+                                line,
+                                left,
+                                limit,
+                                cursor,
+                                a,
+                                b,
+                                &mut |chunk, st| {
+                                    actual.extend(chunk.iter().map(|&byte| (byte, st)));
+                                },
+                            );
+                            assert_eq!(
+                                (got, &actual),
+                                (want, &expected),
+                                "{line:?} left={left} limit={limit} cursor={cursor} sel={a}..{b}"
+                            );
+                        };
+                        // The editor shows a cursor or a selection. Also exercise
+                        // cursor precedence over a range starting at the split.
+                        check(usize::MAX, line.len() + 2, line.len() + 1);
+                        for pos in 0..=line.len() {
+                            check(pos, 0, 0);
+                            check(pos, split, line.len() + 1);
+                            for end in pos..=line.len() + 1 {
+                                check(usize::MAX, pos, end);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn is_forbidden_reference(cp: u32) -> bool {
         matches!(
             cp,
@@ -572,7 +785,11 @@ mod tests {
     fn forbidden_table_matches_reference_for_every_scalar() {
         for cp in 0..=0x10FFFFu32 {
             if let Some(ch) = char::from_u32(cp) {
-                assert_eq!(is_forbidden_unicode(ch), is_forbidden_reference(cp), "U+{cp:04X}");
+                assert_eq!(
+                    is_forbidden_unicode(ch),
+                    is_forbidden_reference(cp),
+                    "U+{cp:04X}"
+                );
             }
         }
     }
@@ -607,15 +824,16 @@ mod tests {
 
         // Selection rendering with SSE2 fast path, wide chars, and EOL newline highlight
         let mut out = String::new();
-        let cols = visit_line_window_sel("hi ✅ ok".as_bytes(), 0, 20, usize::MAX, 3, 7, |s, st| {
-            if st == LINE_STYLE_SEL {
-                out.push('[');
-                out.push_str(core::str::from_utf8(s).unwrap());
-                out.push(']');
-            } else {
-                out.push_str(core::str::from_utf8(s).unwrap());
-            }
-        });
+        let cols =
+            visit_line_window_sel("hi ✅ ok".as_bytes(), 0, 20, usize::MAX, 3, 7, |s, st| {
+                if st == LINE_STYLE_SEL {
+                    out.push('[');
+                    out.push_str(core::str::from_utf8(s).unwrap());
+                    out.push(']');
+                } else {
+                    out.push_str(core::str::from_utf8(s).unwrap());
+                }
+            });
         assert_eq!(out, "hi [✅][ ]ok");
         assert_eq!(cols, 8);
 
@@ -642,7 +860,10 @@ mod tests {
         assert!(!sbuf[..n].contains(&b'\r'));
 
         let exact = vec![b'x'; crate::path::MAX_OSC52_BYTES];
-        assert_eq!(sanitize_selection(&exact, &mut sbuf), Some(crate::path::MAX_OSC52_BYTES));
+        assert_eq!(
+            sanitize_selection(&exact, &mut sbuf),
+            Some(crate::path::MAX_OSC52_BYTES)
+        );
         let over = vec![b'x'; crate::path::MAX_OSC52_BYTES + 1];
         assert_eq!(sanitize_selection(&over, &mut sbuf), None);
     }
@@ -676,7 +897,10 @@ mod tests {
 
         // Stacked combining marks & wide base glyph keep exact width
         let stacked = "a\u{0301}\u{0323}bc".as_bytes();
-        assert_eq!(render_cur(stacked, 3), ("[a\u{0301}\u{0323}]bc".to_string(), 3));
+        assert_eq!(
+            render_cur(stacked, 3),
+            ("[a\u{0301}\u{0323}]bc".to_string(), 3)
+        );
         let wide_comb = "中\u{0301}b".as_bytes();
         assert_eq!(render_cur(wide_comb, 3), ("[中\u{0301}]b".to_string(), 3));
 

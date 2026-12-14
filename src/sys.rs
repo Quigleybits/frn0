@@ -30,50 +30,57 @@ global_asm!(
 _start:
     xor ebp, ebp
     lea rbx, [rip + __ehdr_start]
-    lea r8,  [rip + __rela_dyn_start]
-    lea r9,  [rip + __rela_dyn_end]
-    lea r11, [rip + __rw_start]
-    lea r12, [rip + __rw_end]
+    lea rcx, [rip + __rela_dyn_start]
+    lea rdx, [rip + __rela_dyn_end]
+    lea rdi, [rip + __rw_start]
+    lea rsi, [rip + __relro_end]
 1:
-    cmp r8, r9
+    cmp rcx, rdx
     je 2f
-    lea r10, [r8 + 24]
-    cmp r10, r9
+    # Advance only over complete Elf64_Rela records.
+    add rcx, 24
+    cmp rcx, rdx
     ja 4f
-    cmp qword ptr [r8 + 8], 8
+    cmp qword ptr [rcx - 16], 8     # R_X86_64_RELATIVE, symbol index zero
     jne 4f
-    mov rcx, [r8]
-    test cl, 7
+    mov rax, [rcx - 24]
+    test al, 7
     jnz 4f
-    lea rdx, [rbx + rcx]
-    cmp rdx, rbx
-    jb 4f
-    cmp rdx, r11
-    jb 4f
-    lea rsi, [rdx + 8]
-    cmp rsi, rdx
-    jb 4f
-    cmp rsi, r12
-    ja 4f
-    mov rax, [r8 + 16]
     add rax, rbx
-    mov [rdx], rax
-    mov r8, r10
+    jc 4f
+    cmp rax, rdi
+    jb 4f
+    # Both addresses are 8-byte aligned, so the entire store fits below the end.
+    cmp rax, rsi
+    jae 4f
+    mov r8, [rcx - 8]
+    add r8, rbx
+    mov [rax], r8
     jmp 1b
-4:
-    mov edi, 127
-    mov eax, 231
-    syscall
-    ud2
 2:
-    mov rdi, [rsp]
-    lea rsi, [rsp + 8]
+    # With no interpreter, seal all relocation pages here before calling Rust.
+    lea rdi, [rip + __relro_start]
+    sub rsi, rdi
+    push {prot_read}
+    pop rdx
+    push {mprotect}
+    pop rax
+    syscall
+    test rax, rax
+    jne 4f
+    pop rdi                         # argc
+    mov rsi, rsp                    # argv
     and rsp, -16
     call frn_main
     mov edi, eax
-    mov eax, 231
+3:
+    mov eax, {exit_group}
     syscall
-    ud2
+4:
+    # Invalid relocation or failed protection. Never fall through to Rust.
+    push 127
+    pop rdi
+    jmp 3b
 .size _start, . - _start
 
 .section .text.frn_sigreturn, "ax", @progbits
@@ -91,36 +98,43 @@ frn_sigreturn:
 .hidden memcpy
 .type memcpy, @function
 memcpy:
+.Lcopy_forward:
     mov rax, rdi
     mov rcx, rdx
     rep movsb
     ret
 .size memcpy, . - memcpy
 
-.section .text.memmove, "ax", @progbits
 .global memmove
 .hidden memmove
 .type memmove, @function
 memmove:
+    # Only 0 < dst - src < n (unsigned) needs a backward copy.
     mov rax, rdi
-    mov rcx, rdx
-    test rcx, rcx
-    jz 2f
-    cmp rdi, rsi
-    je 2f
-    mov r8, rdi
-    sub r8, rsi
-    cmp r8, rcx
-    jae 1f
-    lea rdi, [rdi + rcx - 1]
-    lea rsi, [rsi + rcx - 1]
-    std
-    rep movsb
-    cld
-    ret
-1:
-    rep movsb
-2:
+    sub rax, rsi
+    jz .Lmove_done
+    cmp rax, rdx
+    jae .Lcopy_forward
+
+    # Load the whole block before storing, even when the shift is one byte.
+    jmp .Lmove_check
+.Lmove_block:
+    movdqu xmm0, [rsi + rdx]
+    movdqu [rdi + rdx], xmm0
+.Lmove_check:
+    sub rdx, 16
+    jae .Lmove_block
+
+    # Underflow leaves -16..-1. The last byte index fits in EDX (-1 if empty).
+    add edx, 15
+    js .Lmove_done
+.Lmove_byte:
+    mov cl, [rsi + rdx]
+    mov [rdi + rdx], cl
+    dec edx
+    jns .Lmove_byte
+.Lmove_done:
+    xchg rax, rdi                   # Return the original destination.
     ret
 .size memmove, . - memmove
 
@@ -148,11 +162,10 @@ memcmp:
 bcmp:
     xor eax, eax
     mov rcx, rdx
-    test rcx, rcx
-    jz 1f
+    jrcxz 1f
     repe cmpsb
     je 1f
-    movzx eax, byte ptr [rdi - 1]
+    mov al, [rdi - 1]               # Upper bytes of EAX are still zero.
     movzx ecx, byte ptr [rsi - 1]
     sub eax, ecx
 1:
@@ -175,7 +188,10 @@ strlen:
     sub rax, rdi
     ret
 .size strlen, . - strlen
-"#
+"#,
+    mprotect = const SYS_MPROTECT,
+    prot_read = const PROT_READ,
+    exit_group = const SYS_EXIT_GROUP,
 );
 
 /// Run-time address of the `frn_sigreturn` stub. A `lea` needs no GOT slot and no relocation.
@@ -202,6 +218,7 @@ pub const SYS_CLOSE: usize = 3;
 pub const SYS_POLL: usize = 7;
 pub const SYS_LSEEK: usize = 8;
 pub const SYS_MMAP: usize = 9;
+pub const SYS_MPROTECT: usize = 10;
 pub const SYS_MUNMAP: usize = 11;
 pub const SYS_RT_SIGACTION: usize = 13;
 pub const SYS_RT_SIGPROCMASK: usize = 14;
@@ -1664,7 +1681,7 @@ fn cloexec_via_proc_fd() -> Result<(), i32> {
             Err(e) => return Err(e),
         };
         let mut rem = &buf[..nread];
-        while let Some((name, _)) = next_real_dirent(&mut rem) {
+        while let Some((name, _, _)) = next_real_dirent(&mut rem) {
             let Some(fd) = frn0::parse_fd_name(name) else {
                 return Err(EIO);
             };
@@ -2384,9 +2401,31 @@ pub fn sys_exit_group(code: i32) -> ! {
     }
 }
 
-/// Safely parses a single `linux_dirent64` record at the start of `buf`,
-/// returning `(name_bytes, d_type, record_len)` in O(1).
-pub fn next_dirent(buf: &[u8]) -> Option<(&[u8], u8, usize)> {
+/// Skip only whole blocks without NUL or slash. Resume at the first hit so
+/// a slash in the padding after the terminator never counts.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn dirent_prefix(field: &[u8]) -> usize {
+    use core::arch::x86_64::*;
+    let mut i = 0;
+    while i + 16 <= field.len() {
+        // SAFETY: the full unaligned load is within this record's name field.
+        let stop = unsafe {
+            let v = _mm_loadu_si128(field.as_ptr().add(i).cast());
+            let nul = _mm_cmpeq_epi8(v, _mm_setzero_si128());
+            let slash = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'/' as i8));
+            _mm_movemask_epi8(_mm_or_si128(nul, slash))
+        };
+        if stop != 0 {
+            return i + stop.trailing_zeros() as usize;
+        }
+        i += 16;
+    }
+    i
+}
+
+/// Returns (name, d_type, record length, slash before the first NUL).
+pub fn next_dirent(buf: &[u8]) -> Option<(&[u8], u8, usize, bool)> {
     if buf.len() < 20 {
         return None;
     }
@@ -2394,23 +2433,30 @@ pub fn next_dirent(buf: &[u8]) -> Option<(&[u8], u8, usize)> {
     if d_reclen < 20 || d_reclen > buf.len() {
         return None;
     }
-    let d_type = buf[18];
     let name_field = &buf[19..d_reclen];
-    let mut nlen = 0usize;
-    while nlen < name_field.len() && name_field[nlen] != 0 {
+    #[cfg(target_arch = "x86_64")]
+    let mut nlen = dirent_prefix(name_field);
+    #[cfg(not(target_arch = "x86_64"))]
+    let mut nlen = 0;
+    let mut has_slash = false;
+    while let Some(&byte) = name_field.get(nlen) {
+        if byte == 0 {
+            break;
+        }
+        has_slash |= byte == b'/';
         nlen += 1;
     }
-    Some((&name_field[..nlen], d_type, d_reclen))
+    Some((name_field.get(..nlen)?, buf[18], d_reclen, has_slash))
 }
 
 /// Pops the next real entry from `*rem`, skipping `""`, `"."`, and `".."`.
 #[inline(never)]
-pub fn next_real_dirent<'a>(rem: &mut &'a [u8]) -> Option<(&'a [u8], u8)> {
+pub fn next_real_dirent<'a>(rem: &mut &'a [u8]) -> Option<(&'a [u8], u8, bool)> {
     loop {
-        let (name, d_type, used) = next_dirent(rem)?;
-        *rem = &rem[used..];
-        if !matches!(name, b"" | b"." | b"..") {
-            return Some((name, d_type));
+        let (name, d_type, used, has_slash) = next_dirent(rem)?;
+        *rem = rem.get(used..)?;
+        if name.len() > 2 || name.iter().any(|&b| b != b'.') {
+            return Some((name, d_type, has_slash));
         }
     }
 }
@@ -2868,14 +2914,16 @@ unsafe extern "C" fn frn_main(argc: usize, argv: *const *const u8) -> i32 {
     } else {
         None
     };
-    let mut home: Option<&[u8]> = None;
-    let mut xdg_data_home: Option<&[u8]> = None;
-    if !argv.is_null() && argc <= 65536 && unsafe { (*argv.add(argc)).is_null() } {
-        SAVED_ENVP.store(unsafe { argv.add(argc + 1) } as usize, Ordering::Release);
-        home = get_saved_env(b"HOME=", true);
-        xdg_data_home = get_saved_env(b"XDG_DATA_HOME=", true);
-    }
-    crate::run_main(arg1, home, xdg_data_home)
+    crate::run_main(arg1, || {
+        let mut home: Option<&[u8]> = None;
+        let mut xdg_data_home: Option<&[u8]> = None;
+        if !argv.is_null() && argc <= 65536 && unsafe { (*argv.add(argc)).is_null() } {
+            SAVED_ENVP.store(unsafe { argv.add(argc + 1) } as usize, Ordering::Release);
+            home = get_saved_env(b"HOME=", true);
+            xdg_data_home = get_saved_env(b"XDG_DATA_HOME=", true);
+        }
+        (home, xdg_data_home)
+    })
 }
 
 #[panic_handler]

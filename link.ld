@@ -2,8 +2,8 @@
  *
  * Produces a position-independent static executable (ET_DYN with zero PT_INTERP
  * and zero DT_NEEDED) supporting full Linux kernel ASLR, exact AT_PHDR, and strict W^X:
- *   - Segment 0 (R E): ELF headers (FILEHDR PHDRS), .text, .rodata, .rela.dyn, .dynstr
- *   - Segment 1 (R W): .data.rel.ro, .dynamic, .got, .data, .bss (separate virtual page)
+ *   - Segment 0 (R E): ELF headers (FILEHDR PHDRS), .text, .rodata, relocation tables
+ *   - Segment 1 (R W): .data.rel.ro, .dynamic, .got (sealed by _start), then mutable .bss
  *   - GNU_STACK (R W): non-executable stack
  */
 ENTRY(_start)
@@ -21,23 +21,38 @@ SECTIONS
     PROVIDE_HIDDEN(__ehdr_start = 0);
     . = 0 + SIZEOF_HEADERS;
 
+    /* Keep cold code from shifting the inner loops across 64-byte boundaries. */
     .text : {
         *(.text._start)
-        *(.text .text.*)
+        *(.text.*scan_ascii)
+        *(.text.*sort_entry_slice)
+        *(.text.*find_line_end)
+        *(.text.*line_start_col)
+        *(.text.*decode_utf8)
+        *(.text.*char_display_width)
+        *(.text.*contains_delta)
+        /* Keep the newline scan loop in one 64-byte line in both profiles. */
+        *(.text.*count_newlines_sse2)
+        *(.text.*selected_entry_idx)
+        /* Keep first-walk and per-name filtering independent of frame code size. */
+        *(.text.*filter_visible)
+        *(.text.*ensure_full_walk)
+        *(.text SORT_BY_ALIGNMENT(.text.*))
     } :text
 
     .rodata : ALIGN(16) {
-        *(.rodata .rodata.*)
+        *(.rodata SORT_BY_ALIGNMENT(.rodata.*))
+    } :text
+
+    /* Fit the byte-aligned string table before the next 8-byte boundary. */
+    .dynstr : {
+        *(.dynstr)
     } :text
 
     .rela.dyn : ALIGN(8) {
         PROVIDE_HIDDEN(__rela_dyn_start = .);
         *(.rela.dyn .rela.*)
         PROVIDE_HIDDEN(__rela_dyn_end = .);
-    } :text
-
-    .dynstr : {
-        *(.dynstr)
     } :text
 
     .dynsym : ALIGN(8) {
@@ -59,6 +74,7 @@ SECTIONS
     . = ALIGN(16);
     . = . + 0x1000;
     PROVIDE_HIDDEN(__rw_start = .);
+    HIDDEN(__relro_start = . & ~0xfff);
 
     .data.rel.ro : ALIGN(16) {
         *(.data.rel.ro .data.rel.ro.*)
@@ -72,15 +88,23 @@ SECTIONS
         *(.got .got.plt)
     } :data
 
+    /* The RW load starts partway into its first page. Round outwards for
+     * mprotect. Only NOBITS may follow, so the gap costs no file bytes. */
+    . = ALIGN(0x1000);
+    HIDDEN(__relro_end = .);
+
     .data : ALIGN(16) {
         *(.data .data.*)
     } :data
+    ASSERT(SIZEOF(.data) == 0, "initialized mutable data would pad the RELRO page on disk")
 
+    /* The 16-aligned alternate stack comes first, keeping the small mutable
+     * globals together on one page instead of touching both ends of .bss. */
     .bss : ALIGN(16) {
-        *(.bss .bss.*)
+        *(.bss SORT_BY_ALIGNMENT(.bss.*))
         *(COMMON)
     } :data
-    PROVIDE_HIDDEN(__rw_end = .);
+    HIDDEN(__rw_end = .);
 
     /DISCARD/ : {
         *(.eh_frame)

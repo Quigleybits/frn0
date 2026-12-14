@@ -80,9 +80,7 @@ impl FrameBuf {
                 .as_slice()
                 .get(..self.len)
                 .unwrap_or_else(|| crate::bad_arena_view());
-            if write_all(display_tty_fd(), slice).is_err() {
-                self.write_err = true;
-            }
+            self.write_err = write_all(display_tty_fd(), slice).is_err();
         }
         self.len = 0;
     }
@@ -96,12 +94,10 @@ impl FrameBuf {
     }
 
     pub fn end_frame(&mut self) {
-        if !self.write_err {
-            self.push_raw(b"\x1b[?2026l");
-            self.flush();
-        }
+        // After a write error both calls skip I/O and flush clears the buffer.
+        self.push_raw(b"\x1b[?2026l");
+        self.flush();
         if self.write_err {
-            self.len = 0;
             let _ = write_all(display_tty_fd(), b"\x1b[?2026l");
         }
     }
@@ -111,27 +107,21 @@ impl FrameBuf {
         if bytes.is_empty() || self.write_err {
             return;
         }
-        if bytes.len() > self.arena.len() {
-            self.flush();
-            if !self.write_err && write_all(display_tty_fd(), bytes).is_err() {
-                self.write_err = true;
-            }
-            return;
-        }
-        if self.len + bytes.len() > self.arena.len() {
+        let n = bytes.len();
+        if n > self.arena.len() - self.len {
             self.flush();
             if self.write_err {
                 return;
             }
+            if n > self.arena.len() {
+                self.write_err = write_all(display_tty_fd(), bytes).is_err();
+                return;
+            }
         }
-        if let Some((dst, _)) = self
-            .arena
-            .as_mut_slice()
-            .get_mut(self.len..)
-            .and_then(|r| r.split_at_mut_checked(bytes.len()))
-        {
+        let end = self.len + n;
+        if let Some(dst) = self.arena.as_mut_slice().get_mut(self.len..end) {
             dst.copy_from_slice(bytes);
-            self.len += bytes.len();
+            self.len = end;
         }
     }
 
@@ -141,11 +131,31 @@ impl FrameBuf {
 
     #[inline(never)]
     pub fn push_spaces(&mut self, mut count: usize) {
-        const SPACES: &[u8; 16] = b"                ";
+        const BLOCK: usize = 16;
+        const SPACES: [u8; BLOCK] = [b' '; BLOCK];
         while count > 0 && !self.write_err {
-            let n = count.min(16);
-            self.push_raw(&SPACES[..n]);
-            count -= n;
+            // Fixed stores avoid memset. Only the requested prefix enters the frame.
+            let Some(room) = self.arena.as_mut_slice().get_mut(self.len..) else {
+                return;
+            };
+            let mut filled = 0;
+            let (blocks, _) = room.as_chunks_mut::<BLOCK>();
+            for dst in blocks {
+                *dst = SPACES;
+                filled += BLOCK;
+                if filled >= count {
+                    self.len += count;
+                    return;
+                }
+            }
+            self.len += filled;
+            count -= filled;
+            // Let push_raw decide whether a short tail fits before flushing.
+            if count < BLOCK {
+                self.push_raw(&SPACES[..count]);
+                return;
+            }
+            self.flush();
         }
     }
 
@@ -213,16 +223,21 @@ impl FrameBuf {
             SGR_CURSOR => (34, b";7;1m"),
             c => (c, b"m"),
         };
+        self.push_csi(base as u64, tail);
+    }
+
+    #[inline(never)]
+    fn push_csi(&mut self, value: u64, tail: &[u8]) {
         self.push_raw(b"\x1b[");
-        self.push_u64_right(base as u64, 0);
+        self.push_u64_right(value, 0);
         self.push_raw(tail);
     }
 
     #[inline(never)]
     pub fn seg_spaces(&mut self, n: usize) {
-        let sp = n.min(self.seg_remaining());
+        let sp = n.min(self.remaining_cols);
+        self.remaining_cols -= sp;
         self.push_spaces(sp);
-        self.seg_advance(sp);
     }
 
     #[inline(never)]
@@ -288,16 +303,16 @@ impl FrameBuf {
     pub fn push_u64_right(&mut self, v: u64, width: usize) {
         let mut buf = [0u8; 20];
         let s = u64_to_dec(v, &mut buf);
-        self.push_spaces(width.saturating_sub(s.len()));
+        if width > s.len() {
+            self.push_spaces(width - s.len());
+        }
         self.push_raw(s);
     }
 
     /// Moves the cursor to column 1 of the 1-based `row`.
     #[inline(never)]
     pub fn move_to_row(&mut self, row: u16) {
-        self.push_raw(b"\x1b[");
-        self.push_u64_right(row.max(1) as u64, 0);
-        self.push_raw(b";1H");
+        self.push_csi(row.max(1) as u64, b";1H");
     }
 }
 
@@ -346,7 +361,7 @@ impl InputReader {
     }
 
     #[inline(never)]
-    pub fn next_event(&mut self) -> Event {
+    pub fn next_event(&mut self, mut before_read: impl FnMut()) -> Event {
         self.state.next_event(
             || {
                 if take_term_flag() {
@@ -357,12 +372,15 @@ impl InputReader {
                     None
                 }
             },
-            fill_more_stdin,
+            |state, timeout| {
+                before_read();
+                fill_more_stdin(state, timeout)
+            },
         )
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 fn fill_more_stdin(s: &mut InputState, timeout_ms: i32) -> FillResult {
     if s.pos > 0 {
         let rem = s.len - s.pos;

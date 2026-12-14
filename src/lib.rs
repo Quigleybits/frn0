@@ -112,6 +112,10 @@ impl<'a> BufCursor<'a> {
         self.pos = end;
     }
 
+    pub(crate) fn pop_path_component(&mut self) {
+        self.pos = path::last_slash_plus_one(&self.buf[..self.pos]).saturating_sub(1);
+    }
+
     /// Writes a directory prefix, including the trailing separator.
     #[inline(never)]
     pub fn push_dir_prefix(&mut self, dir: &[u8]) {
@@ -492,6 +496,26 @@ mod tests {
         xattr_snap_find, xattr_snap_next,
     };
     use super::width_table::char_display_width;
+
+    #[test]
+    fn rotating_raw_buffers_survive_validation_paste_and_retry() {
+        let mut ed = super::editor_buf::EditorState::new();
+        let (mut text, mut a, mut b) = ([0; 8], *b"A\r\n.....", *b"preview\n");
+        ed.load_raw(&a[..3], &mut text).unwrap();
+        assert!(ed.insert_char(&mut text, 'x'));
+        ed.load_raw_opt(&b, &mut text, false).unwrap();
+        assert!(ed.dirty);
+        assert_eq!(ed.serialize(&text, &mut b), Some(4));
+        assert_eq!(&b[..4], b"xA\r\n");
+
+        let mut pending = 0;
+        assert!(ed.queue_paste(text.len(), &mut a, &mut pending, '\n'));
+        assert!(ed.flush_paste(&mut text, &a, &mut pending));
+        assert_eq!(ed.serialize(&text, &mut a[..5]), None);
+        assert_eq!(&b[..4], b"xA\r\n");
+        assert_eq!(ed.serialize(&text, &mut a), Some(6));
+        assert_eq!(&a[..6], b"x\r\nA\r\n");
+    }
 
     #[test]
     fn u64_to_dec_edge_cases() {

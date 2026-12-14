@@ -25,7 +25,11 @@ pub const fn pack_mouse(kind: u8, col: u16, row: u16) -> u32 {
 
 #[inline(always)]
 pub const fn unpack_mouse(packed: u32) -> (u8, u16, u16) {
-    ((packed >> 28) as u8, ((packed >> 14) & 0x3FFF) as u16, (packed & 0x3FFF) as u16)
+    (
+        (packed >> 28) as u8,
+        ((packed >> 14) & 0x3FFF) as u16,
+        (packed & 0x3FFF) as u16,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,11 +94,9 @@ impl Event {
     #[inline(never)]
     pub fn nav_delta(self, page: isize) -> isize {
         match self {
-            Event::Up => -1,
-            Event::Down => 1,
             Event::PgUp => -page,
             Event::PgDn => page,
-            _ => 0,
+            _ => isize::from(self == Event::Down) - isize::from(self == Event::Up),
         }
     }
 }
@@ -181,6 +183,8 @@ pub enum FillResult {
     Eof,     // EOF, POLLHUP/POLLERR, or fatal error
 }
 
+pub const INPUT_CAP: usize = 512;
+
 #[repr(C)]
 pub struct InputState {
     // Hot small fields FIRST (offsets < 0x80 -> 1-byte x86 disp8 encoding!).
@@ -188,7 +192,7 @@ pub struct InputState {
     pub len: usize,
     pub eof: bool,
     pub decoder: InputDecoder,
-    pub buf: [u8; 512],
+    pub buf: [u8; INPUT_CAP],
 }
 
 impl InputState {
@@ -198,7 +202,7 @@ impl InputState {
             len: 0,
             eof: false,
             decoder: InputDecoder::new(),
-            buf: [0u8; 512],
+            buf: [0u8; INPUT_CAP],
         }
     }
 
@@ -224,18 +228,15 @@ impl InputState {
                 }
                 final_chunk = false;
                 let idle_ms = self.decoder.idle_timeout_ms();
-                match fill_more(self, idle_ms) {
-                    FillResult::Read => {}
-                    FillResult::Timeout if idle_ms >= 0 => {
-                        // Clear paste taint / abandoned SGR discard ONLY on an actual ppoll Ok(0) timeout.
-                        self.decoder.on_idle_timeout();
-                        continue;
-                    }
-                    FillResult::Timeout | FillResult::Retry => continue,
-                    FillResult::Eof => {
+                let result = fill_more(self, idle_ms);
+                if result != FillResult::Read {
+                    if result == FillResult::Eof {
                         self.eof = true;
-                        continue;
+                    } else if result == FillResult::Timeout && idle_ms >= 0 {
+                        // Only a real idle timeout clears paste taint or an abandoned SGR.
+                        self.decoder.on_idle_timeout();
                     }
+                    continue;
                 }
             }
 
@@ -308,7 +309,11 @@ impl InputDecoder {
             self.cand_pos = 0;
             self.cand_len = 0;
         }
-        let ev = if is_ctrl_non_esc(b) { ctrl_event(b) } else { Event::Char(b as char) };
+        let ev = if is_ctrl_non_esc(b) {
+            ctrl_event(b)
+        } else {
+            Event::Char(b as char)
+        };
         DecodeStep::Emit(ev, 0)
     }
 
@@ -616,7 +621,14 @@ impl InputDecoder {
         }
         // Linux console F1: `\x1b[[A`
         if buf[2] == b'[' {
-            return DecodeStep::Emit(if buf[3] == b'A' { Event::F1 } else { Event::None }, 4);
+            return DecodeStep::Emit(
+                if buf[3] == b'A' {
+                    Event::F1
+                } else {
+                    Event::None
+                },
+                4,
+            );
         }
 
         let max_scan = buf.len().min(34);
@@ -678,7 +690,13 @@ impl InputDecoder {
         }
         // Kitty keyboard protocol `:event-type` (omitted or 1 = press, 2 = repeat, 3 = release).
         let eff_ev = if saw_ev_sub { ev_type } else { 1 };
-        let modi = if p2 != 0 { p2 } else if semi == 0 && p1 == 5 { 5 } else { 0 };
+        let modi = if p2 != 0 {
+            p2
+        } else if semi == 0 && p1 == 5 {
+            5
+        } else {
+            0
+        };
         if final_b == b'~' {
             // The two bracketed-paste markers change decoder state; every other `~` key is a constant.
             if semi == 0 && (p1 == 200 || p1 == 201) {
@@ -700,30 +718,25 @@ impl InputDecoder {
     }
 }
 
-/// Dispatches CSI key events (modified arrows, Home/End, CSI-u, and plain keys) out of line
-/// so LLVM never jump-threads `modi` into duplicate switch tables.
+/// Keep modified keys together so CSI and SS3 share the plain-key fallback.
 #[inline(never)]
 fn csi_key_event(final_b: u8, modi: u16, p1: u16, eff_ev: u16) -> Event {
     if final_b == b'u' {
-        // CSI-u Alt-O dispatches ONLY on key press (`eff_ev == 1`), never repeat/release.
-        if (modi == 3 || modi == 4) && (p1 == 111 || p1 == 79) && eff_ev == 1 {
-            return Event::AltO;
-        }
-        if modi == 3 && (p1 == 45 || p1 == 61) {
-            return if p1 == 45 { Event::TreeShrink } else { Event::TreeWiden };
-        }
-        return Event::None;
+        // interpret_csi filters releases. Only a press may trigger Alt-O.
+        return match (p1, modi, eff_ev) {
+            (45, 3, _) => Event::TreeShrink,
+            (61, 3, _) => Event::TreeWiden,
+            (79 | 111, 3 | 4, 1) => Event::AltO,
+            _ => Event::None,
+        };
     }
-    match modi {
-        2 => match final_b {
-            b'C' => Event::ShiftRight,
-            b'D' => Event::ShiftLeft,
-            b'F' => Event::ShiftEnd,
-            b'H' => Event::ShiftHome,
-            _ => plain_event(final_b),
-        },
-        3 if final_b == b'A' => Event::AltUp,
-        5 | 6 if final_b == b'C' || final_b == b'D' => match (modi == 6, final_b == b'C') {
+    match (modi, final_b) {
+        (2, b'C') => Event::ShiftRight,
+        (2, b'D') => Event::ShiftLeft,
+        (2, b'F') => Event::ShiftEnd,
+        (2, b'H') => Event::ShiftHome,
+        (3, b'A') => Event::AltUp,
+        (5..=6, b'C' | b'D') => match (modi == 6, final_b == b'C') {
             (false, true) => Event::CtrlRight,
             (false, false) => Event::CtrlLeft,
             (true, true) => Event::TreeWiden,
@@ -780,14 +793,26 @@ fn parse_sgr_mouse(params: &[u8], final_b: u8) -> Event {
     } else {
         return Event::None;
     };
-    Event::Mouse(pack_mouse(kind, p1.saturating_sub(1), (cur as u16).saturating_sub(1)))
+    Event::Mouse(pack_mouse(
+        kind,
+        p1.saturating_sub(1),
+        (cur as u16).saturating_sub(1),
+    ))
 }
 
-/// Event of a control byte (below 0x20, or DEL). Mapping DEL -> BS keeps the range
-/// `0..=0x17` compact so LLVM emits a single 24-byte lookup table.
+/// Keep DEL out of the dense C0 key lookup.
 #[inline(never)]
 fn ctrl_event(b: u8) -> Event {
-    match if b == 0x7F { 0x08 } else { b } {
+    if b == 0x7f {
+        Event::Backspace
+    } else {
+        c0_event(b)
+    }
+}
+
+#[inline(never)]
+fn c0_event(b: u8) -> Event {
+    match b {
         0x01 => Event::CtrlA,
         0x03 => Event::CtrlC,
         0x08 => Event::Backspace,
@@ -857,6 +882,144 @@ mod tests {
     }
 
     #[test]
+    fn control_bytes_and_single_byte_decoding() {
+        for b in 0..=u8::MAX {
+            let ctrl = match b {
+                0x01 => Event::CtrlA,
+                0x03 => Event::CtrlC,
+                0x08 | 0x7f => Event::Backspace,
+                0x09 => Event::Tab,
+                0x0a | 0x0d => Event::Enter,
+                0x0c => Event::CtrlL,
+                0x0e => Event::CtrlN,
+                0x11 => Event::CtrlQ,
+                0x12 => Event::CtrlR,
+                0x13 => Event::CtrlS,
+                0x15 => Event::CtrlU,
+                0x17 => Event::CtrlW,
+                _ => Event::None,
+            };
+            assert_eq!(ctrl_event(b), ctrl, "control {b:#x}");
+            let expected = match b {
+                0x1b => Event::Esc,
+                0x20..=0x7e => Event::Char(char::from(b)),
+                _ => ctrl,
+            };
+            assert_eq!(
+                InputDecoder::new().decode(&[b], true),
+                DecodeStep::Emit(expected, 1),
+                "byte {b:#x}"
+            );
+
+            let mut decoder = InputDecoder::new();
+            assert_eq!(
+                decoder.decode(PASTE_START, true),
+                DecodeStep::Emit(Event::None, PASTE_START.len())
+            );
+            let pasted = match b {
+                b'\r' | b'\n' => Event::PasteChar('\n'),
+                b'\t' | 0x20..=0x7e => Event::PasteChar(char::from(b)),
+                _ => Event::None,
+            };
+            assert_eq!(
+                decoder.decode(&[b], true),
+                DecodeStep::Emit(pasted, 1),
+                "paste {b:#x}"
+            );
+            assert_eq!(
+                decoder.decode(PASTE_END, true),
+                DecodeStep::Emit(Event::PasteEnd, PASTE_END.len())
+            );
+            assert_eq!(
+                decoder.decode(&[b], true),
+                DecodeStep::Emit(Event::None, 1),
+                "after paste {b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn ss3_and_csi_key_mappings() {
+        for b in 0..=u8::MAX {
+            let plain = match b {
+                b'A' => Event::Up,
+                b'B' => Event::Down,
+                b'C' => Event::Right,
+                b'D' => Event::Left,
+                b'F' => Event::End,
+                b'H' => Event::Home,
+                b'P' => Event::F1,
+                b'Q' => Event::F2,
+                _ => Event::None,
+            };
+            assert_eq!(
+                InputDecoder::new().decode(&[0x1b, b'O', b], true),
+                DecodeStep::Emit(plain, 3),
+                "SS3 {b:#x}"
+            );
+            let consumed = if (0x20..=0x7e).contains(&b) { 3 } else { 2 };
+            assert_eq!(
+                InputDecoder::new().decode(&[0x1b, b'[', b], true),
+                DecodeStep::Emit(plain, consumed),
+                "CSI {b:#x}"
+            );
+            for modi in 0..=u16::MAX {
+                let expected = match (modi, b) {
+                    (2, b'C') => Event::ShiftRight,
+                    (2, b'D') => Event::ShiftLeft,
+                    (2, b'F') => Event::ShiftEnd,
+                    (2, b'H') => Event::ShiftHome,
+                    (3, b'A') => Event::AltUp,
+                    (5, b'C') => Event::CtrlRight,
+                    (5, b'D') => Event::CtrlLeft,
+                    (6, b'C') => Event::TreeWiden,
+                    (6, b'D') => Event::TreeShrink,
+                    _ => plain,
+                };
+                assert_eq!(csi_key_event(b, modi, 1, 1), expected, "CSI {modi} {b:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn csi_u_modifiers_and_event_types() {
+        assert!(decode_all(b"\x1b[45;3:3u\x1b[61;3:3u\x1b[111;3:3u").is_empty());
+        for key in 0..=u16::MAX {
+            for modi in [0, 1, 2, 3, 4, 5, 6, u16::MAX] {
+                for ty in [0, 1, 2, 4, u16::MAX] {
+                    let expected =
+                        if (modi == 3 || modi == 4) && (key == 111 || key == 79) && ty == 1 {
+                            Event::AltO
+                        } else if modi == 3 && key == 45 {
+                            Event::TreeShrink
+                        } else if modi == 3 && key == 61 {
+                            Event::TreeWiden
+                        } else {
+                            Event::None
+                        };
+                    assert_eq!(
+                        csi_key_event(b'u', modi, key, ty),
+                        expected,
+                        "{key};{modi}:{ty}u"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_steps_preserve_direction_and_ignore_other_keys() {
+        for page in [0, 1, 29, isize::MAX] {
+            assert_eq!(Event::Up.nav_delta(page), -1);
+            assert_eq!(Event::Down.nav_delta(page), 1);
+            assert_eq!(Event::PgUp.nav_delta(page), -page);
+            assert_eq!(Event::PgDn.nav_delta(page), page);
+            assert_eq!(Event::Enter.nav_delta(page), 0);
+            assert_eq!(Event::Char('x').nav_delta(page), 0);
+        }
+    }
+
+    #[test]
     fn decodes_navigation_ctrl_and_f1_variants() {
         let seq = b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[1;5D\x1b[1;5C\x1bOP\x1b[11~\x1b[[A\x1b[3~\x13\x11\x12\
                     \x1bOQ\x1b[12~\x1b[1;2Q\x1b[1;2C\x1b[1;2D\x1b[1;2H\x1b[1;2F\x1b[1;3A\x1bh\x1br\x1b\x7f\x01\x0c\x0e\x17";
@@ -901,8 +1064,18 @@ mod tests {
         let stream = "\x1b[200~abc\x0c\x0e\x13\x11\x1bOQ\x1b[31m\r\ndef\u{202E}\u{200B}!\x1b[201~\x0c\x0e\x13\x11\x1bOQ\x1b[A\x1b[201~".as_bytes();
         let events = decode_all(stream);
         // Neither embedded controls NOR trailing same-burst controls after in-band \x1b[201~ may execute!
-        for forbidden in [Event::CtrlS, Event::CtrlQ, Event::CtrlL, Event::CtrlN, Event::F2, Event::Up] {
-            assert!(!events.contains(&forbidden), "forbidden event {forbidden:?} leaked from paste");
+        for forbidden in [
+            Event::CtrlS,
+            Event::CtrlQ,
+            Event::CtrlL,
+            Event::CtrlN,
+            Event::F2,
+            Event::Up,
+        ] {
+            assert!(
+                !events.contains(&forbidden),
+                "forbidden event {forbidden:?} leaked from paste"
+            );
         }
         let paste_end_pos = events.iter().position(|&e| e == Event::PasteEnd).unwrap();
         assert_eq!(paste_end_pos, events.len() - 1);
@@ -932,11 +1105,17 @@ mod tests {
         }
 
         // Once completed, enters paste and drops embedded & trailing burst commands.
-        assert_eq!(dec.decode(b"\x1b[200~hi\x1b[20", false), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[200~hi\x1b[20", false),
+            DecodeStep::Emit(Event::None, 6)
+        );
         assert!(dec.in_paste());
         assert!(dec.is_paste_framing_prefix(b"\x1b[20"));
         assert_eq!(dec.decode(b"\x1b[20", false), DecodeStep::NeedMore);
-        assert_eq!(dec.decode(b"\x1b[201~\x11", false), DecodeStep::Emit(Event::PasteEnd, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[201~\x11", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
         assert!(!dec.in_paste());
         assert!(dec.is_paste_tainted());
         // Trailing Ctrl-Q in same burst is suppressed!
@@ -944,7 +1123,10 @@ mod tests {
 
         // Once the paste-taint window drains idle, normal commands work again.
         dec.clear_paste_taint();
-        assert_eq!(dec.decode(b"\x11", false), DecodeStep::Emit(Event::CtrlQ, 1));
+        assert_eq!(
+            dec.decode(b"\x11", false),
+            DecodeStep::Emit(Event::CtrlQ, 1)
+        );
     }
 
     #[test]
@@ -959,18 +1141,27 @@ mod tests {
         assert_eq!(dec.pending_timeout_ms(b"["), 50);
         assert_eq!(dec.pending_timeout_ms(b"[20"), -1);
         assert_eq!(dec.decode(b"[20", false), DecodeStep::NeedMore);
-        assert_eq!(dec.decode(b"[200~", false), DecodeStep::Emit(Event::None, 5));
+        assert_eq!(
+            dec.decode(b"[200~", false),
+            DecodeStep::Emit(Event::None, 5)
+        );
         assert!(dec.in_paste());
 
         // Controls inside paste are dropped; end marker arms paste_tainted
         assert_eq!(dec.decode(b"\x13", false), DecodeStep::Emit(Event::None, 1));
         assert_eq!(dec.decode(b"\x11", false), DecodeStep::Emit(Event::None, 1));
-        assert_eq!(dec.decode(b"\x1b[201~", false), DecodeStep::Emit(Event::PasteEnd, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[201~", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
         assert!(dec.is_paste_tainted());
 
         // Subsequent queued read bursts stay suppressed until clear_paste_taint() on idle drain
         for chunk in [b"\x13".as_slice(), b"\x11", b"\x1b[A", b"\x1b[201~", b"x"] {
-            assert_eq!(dec.decode(chunk, false), DecodeStep::Emit(Event::None, chunk.len()));
+            assert_eq!(
+                dec.decode(chunk, false),
+                DecodeStep::Emit(Event::None, chunk.len())
+            );
         }
         assert!(dec.is_paste_tainted());
 
@@ -978,7 +1169,10 @@ mod tests {
         let mut dec2 = InputDecoder::new();
         assert_eq!(dec2.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(dec2.decode(b"[", false), DecodeStep::NeedMore);
-        assert_eq!(dec2.decode(b"[", true), DecodeStep::Emit(Event::Char('['), 1));
+        assert_eq!(
+            dec2.decode(b"[", true),
+            DecodeStep::Emit(Event::Char('['), 1)
+        );
     }
 
     #[test]
@@ -1017,33 +1211,84 @@ mod tests {
     #[test]
     fn decodes_ctrl_c_and_alt_o_without_breaking_ss3_or_paste() {
         let mut dec = InputDecoder::new();
-        assert_eq!(dec.decode(b"\x03", false), DecodeStep::Emit(Event::CtrlC, 1));
-        assert_eq!(dec.decode(b"\x1bo", false), DecodeStep::Emit(Event::AltO, 2));
+        assert_eq!(
+            dec.decode(b"\x03", false),
+            DecodeStep::Emit(Event::CtrlC, 1)
+        );
+        assert_eq!(
+            dec.decode(b"\x1bo", false),
+            DecodeStep::Emit(Event::AltO, 2)
+        );
         // Split SS3 F1 (`\x1bO` + `P`) waits on non-final chunk and still emits F1;
         // Delayed/truncated `\x1bO` MUST emit None (never AltO!), while CSI-u
         // `\x1b[111;3u` and `\x1b[79;3u` unambiguously emit AltO!
         assert_eq!(dec.decode(b"\x1bO", false), DecodeStep::NeedMore);
         assert_eq!(dec.decode(b"\x1bOP", false), DecodeStep::Emit(Event::F1, 3));
         assert_eq!(dec.decode(b"\x1bO", true), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec.decode(b"\x1b[111;3u", false), DecodeStep::Emit(Event::AltO, 8));
-        assert_eq!(dec.decode(b"\x1b[79;3u", false), DecodeStep::Emit(Event::AltO, 7));
-        assert_eq!(dec.decode(b"\x1b[111:79;4u", false), DecodeStep::Emit(Event::AltO, 11));
+        assert_eq!(
+            dec.decode(b"\x1b[111;3u", false),
+            DecodeStep::Emit(Event::AltO, 8)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[79;3u", false),
+            DecodeStep::Emit(Event::AltO, 7)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111:79;4u", false),
+            DecodeStep::Emit(Event::AltO, 11)
+        );
         // CSI-u event types — press (:1) emits AltO; repeat (:2), release (:3),
         // and malformed empty event type (:) MUST NOT launch a second opener!
-        assert_eq!(dec.decode(b"\x1b[111;3:1u", false), DecodeStep::Emit(Event::AltO, 10));
-        assert_eq!(dec.decode(b"\x1b[111:79;4:1u", false), DecodeStep::Emit(Event::AltO, 13));
-        assert_eq!(dec.decode(b"\x1b[111;3:2u", false), DecodeStep::Emit(Event::None, 10));
-        assert_eq!(dec.decode(b"\x1b[111;3:3u", false), DecodeStep::Emit(Event::None, 10));
-        assert_eq!(dec.decode(b"\x1b[79;3:3u", false), DecodeStep::Emit(Event::None, 9));
-        assert_eq!(dec.decode(b"\x1b[111:79;4:3u", false), DecodeStep::Emit(Event::None, 13));
-        assert_eq!(dec.decode(b"\x1b[111;3:u", false), DecodeStep::Emit(Event::None, 9));
-        assert_eq!(dec.decode(b"\x1b[1;3:3A", false), DecodeStep::Emit(Event::None, 8));
-        assert_eq!(dec.decode(b"\x1b[3;1:3~", false), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec.decode(b"\x1b[111;3:1u", false),
+            DecodeStep::Emit(Event::AltO, 10)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111:79;4:1u", false),
+            DecodeStep::Emit(Event::AltO, 13)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111;3:2u", false),
+            DecodeStep::Emit(Event::None, 10)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111;3:3u", false),
+            DecodeStep::Emit(Event::None, 10)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[79;3:3u", false),
+            DecodeStep::Emit(Event::None, 9)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111:79;4:3u", false),
+            DecodeStep::Emit(Event::None, 13)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[111;3:u", false),
+            DecodeStep::Emit(Event::None, 9)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[1;3:3A", false),
+            DecodeStep::Emit(Event::None, 8)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[3;1:3~", false),
+            DecodeStep::Emit(Event::None, 8)
+        );
         // Both Ctrl-C and Alt-O are suppressed inside bracketed paste.
-        assert_eq!(dec.decode(b"\x1b[200~", false), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[200~", false),
+            DecodeStep::Emit(Event::None, 6)
+        );
         assert_eq!(dec.decode(b"\x03", false), DecodeStep::Emit(Event::None, 1));
-        assert_eq!(dec.decode(b"\x1bo", false), DecodeStep::Emit(Event::None, 1));
-        assert_eq!(dec.decode(b"\x1b[201~", false), DecodeStep::Emit(Event::PasteEnd, 6));
+        assert_eq!(
+            dec.decode(b"\x1bo", false),
+            DecodeStep::Emit(Event::None, 1)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[201~", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
     }
 
     #[test]
@@ -1066,7 +1311,10 @@ mod tests {
                 Event::Mouse(pack_mouse(MOUSE_LEFT_DOWN, 0x3FFF, 0x3FFF)),
             ]
         );
-        assert_eq!(unpack_mouse(pack_mouse(MOUSE_LEFT_DRAG, 30, 5)), (MOUSE_LEFT_DRAG, 30, 5));
+        assert_eq!(
+            unpack_mouse(pack_mouse(MOUSE_LEFT_DRAG, 30, 5)),
+            (MOUSE_LEFT_DRAG, 30, 5)
+        );
 
         // Unknown buttons (middle, right, hover 35, horizontal wheel 66/67, extra 128, wheel release)
         // and malformed SGR syntax MUST be ignored cleanly without stalling or mis-dispatching.
@@ -1099,18 +1347,28 @@ mod tests {
         }
         // Letter inside SGR params terminates CSI at the final byte ('a') cleanly as Event::None
         let mut dec_alpha = InputDecoder::new();
-        assert_eq!(dec_alpha.decode(b"\x1b[<0;abc;5M", false), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec_alpha.decode(b"\x1b[<0;abc;5M", false),
+            DecodeStep::Emit(Event::None, 6)
+        );
 
         // Truncated SGR mouse waits on non-final chunk, drops cleanly on final timeout,
         // and enters discard_sgr so trailing suffix bytes never leak as normal keys!
         let mut dec = InputDecoder::new();
         assert_eq!(dec.decode(b"\x1b[<0;10;", false), DecodeStep::NeedMore);
-        assert_eq!(dec.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(dec.decode(b"20Mz", false), DecodeStep::Emit(Event::None, 3));
-        assert_eq!(dec.decode(b"z", false), DecodeStep::Emit(Event::Char('z'), 1));
+        assert_eq!(
+            dec.decode(b"z", false),
+            DecodeStep::Emit(Event::Char('z'), 1)
+        );
 
         // Keyboard divider resize: Alt-- / Alt-=, Ctrl-Shift-Left/Right, CSI-u (press/repeat only)
-        let resize_seq = b"\x1b-\x1b=\x1b[1;6D\x1b[1;6C\x1b[45;3u\x1b[61;3u\x1b[45;3:3u\x1b[61;3:3u";
+        let resize_seq =
+            b"\x1b-\x1b=\x1b[1;6D\x1b[1;6C\x1b[45;3u\x1b[61;3u\x1b[45;3:3u\x1b[61;3:3u";
         assert_eq!(
             decode_all(resize_seq),
             vec![
@@ -1130,27 +1388,51 @@ mod tests {
         let mut over = Vec::from(b"\x1b[<".as_slice());
         over.extend_from_slice(&[b'0'; 50]);
         over.extend_from_slice(b";50;20Mabc");
-        assert_eq!(decode_all(&over), vec![Event::Char('a'), Event::Char('b'), Event::Char('c')]);
+        assert_eq!(
+            decode_all(&over),
+            vec![Event::Char('a'), Event::Char('b'), Event::Char('c')]
+        );
 
         // 2. Delayed/timeout split SGR report across multiple follow-up chunks drops all suffix bytes.
         let mut dec = InputDecoder::new();
         assert_eq!(dec.decode(b"\x1b[<0;1", false), DecodeStep::NeedMore);
-        assert_eq!(dec.decode(b"\x1b[<0;1", true), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[<0;1", true),
+            DecodeStep::Emit(Event::None, 6)
+        );
         assert_eq!(dec.decode(b"0;", false), DecodeStep::Emit(Event::None, 2));
         assert_eq!(dec.decode(b"20", false), DecodeStep::Emit(Event::None, 2));
         assert_eq!(dec.decode(b"Mx", false), DecodeStep::Emit(Event::None, 1));
-        assert_eq!(dec.decode(b"x", false), DecodeStep::Emit(Event::Char('x'), 1));
+        assert_eq!(
+            dec.decode(b"x", false),
+            DecodeStep::Emit(Event::Char('x'), 1)
+        );
 
         // 3. Delayed/timeout SGR report interrupted by a fresh ESC sequence recovers cleanly.
         let mut dec2 = InputDecoder::new();
-        assert_eq!(dec2.decode(b"\x1b[<0;10", true), DecodeStep::Emit(Event::None, 7));
-        assert_eq!(dec2.decode(b";20\x1b[A", false), DecodeStep::Emit(Event::None, 3));
-        assert_eq!(dec2.decode(b"\x1b[A", false), DecodeStep::Emit(Event::Up, 3));
+        assert_eq!(
+            dec2.decode(b"\x1b[<0;10", true),
+            DecodeStep::Emit(Event::None, 7)
+        );
+        assert_eq!(
+            dec2.decode(b";20\x1b[A", false),
+            DecodeStep::Emit(Event::None, 3)
+        );
+        assert_eq!(
+            dec2.decode(b"\x1b[A", false),
+            DecodeStep::Emit(Event::Up, 3)
+        );
 
         // 4. Fresh ESC immediately after timed-out `\x1b[<` prefix decodes immediately.
         let mut dec3 = InputDecoder::new();
-        assert_eq!(dec3.decode(b"\x1b[<", true), DecodeStep::Emit(Event::None, 3));
-        assert_eq!(dec3.decode(b"\x1b[B", false), DecodeStep::Emit(Event::Down, 3));
+        assert_eq!(
+            dec3.decode(b"\x1b[<", true),
+            DecodeStep::Emit(Event::None, 3)
+        );
+        assert_eq!(
+            dec3.decode(b"\x1b[B", false),
+            DecodeStep::Emit(Event::Down, 3)
+        );
 
         // 5. Truncated SGR interrupted by fresh ESC within 34 B drops prefix and decodes fresh ESC.
         assert_eq!(decode_all(b"\x1b[<0;10\x1b[C"), vec![Event::Right]);
@@ -1158,21 +1440,48 @@ mod tests {
         // 6. Unterminated discard_sgr NEVER swallows Ctrl-Q/Tab,
         // AND keeps discard_sgr armed across control bytes so trailing report suffix (`5M`) NEVER leaks!
         let mut dec4 = InputDecoder::new();
-        assert_eq!(dec4.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
-        assert_eq!(dec4.decode(b"\x11", false), DecodeStep::Emit(Event::CtrlQ, 1));
+        assert_eq!(
+            dec4.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
+        assert_eq!(
+            dec4.decode(b"\x11", false),
+            DecodeStep::Emit(Event::CtrlQ, 1)
+        );
         // Complete the discarded SGR with valid row digits + M, then test Tab + 5M + Z
         assert_eq!(dec4.decode(b"5M", false), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec4.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
-        assert_eq!(dec4.decode(b"\t5MZ", false), DecodeStep::Emit(Event::Tab, 1));
+        assert_eq!(
+            dec4.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
+        assert_eq!(
+            dec4.decode(b"\t5MZ", false),
+            DecodeStep::Emit(Event::Tab, 1)
+        );
         assert_eq!(dec4.decode(b"5MZ", false), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec4.decode(b"Z", false), DecodeStep::Emit(Event::Char('Z'), 1));
+        assert_eq!(
+            dec4.decode(b"Z", false),
+            DecodeStep::Emit(Event::Char('Z'), 1)
+        );
         // Suffix bytes before Ctrl-Q + single-chunk `\x1b[<0;10;\t5MZ` + `\x1b[<0;10;\x11`
-        assert_eq!(dec4.decode(b"\x1b[<0;10", true), DecodeStep::Emit(Event::None, 7));
-        assert_eq!(dec4.decode(b";5\x11", false), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec4.decode(b"\x11", false), DecodeStep::Emit(Event::CtrlQ, 1));
+        assert_eq!(
+            dec4.decode(b"\x1b[<0;10", true),
+            DecodeStep::Emit(Event::None, 7)
+        );
+        assert_eq!(
+            dec4.decode(b";5\x11", false),
+            DecodeStep::Emit(Event::None, 2)
+        );
+        assert_eq!(
+            dec4.decode(b"\x11", false),
+            DecodeStep::Emit(Event::CtrlQ, 1)
+        );
         assert_eq!(dec4.decode(b"M", false), DecodeStep::Emit(Event::None, 1));
         assert_eq!(decode_all(b"\x1b[<0;10;\x11"), vec![Event::CtrlQ]);
-        assert_eq!(decode_all(b"\x1b[<0;10;\t5MZ"), vec![Event::Tab, Event::Char('Z')]);
+        assert_eq!(
+            decode_all(b"\x1b[<0;10;\t5MZ"),
+            vec![Event::Tab, Event::Char('Z')]
+        );
         assert_eq!(decode_all(b"\x1b[<0;10;\x075MZ"), vec![Event::Char('Z')]);
 
         // 7. Delayed valid SGR `[<d;d;d[Mm]` after timed-out lone ESC
@@ -1198,10 +1507,19 @@ mod tests {
         let mut dec6 = InputDecoder::new();
         assert_eq!(dec6.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(dec6.decode(b"[", false), DecodeStep::NeedMore);
-        assert_eq!(dec6.decode(b"[<0;10;", false), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec6.decode(b"0;10;", false), DecodeStep::Emit(Event::None, 5));
+        assert_eq!(
+            dec6.decode(b"[<0;10;", false),
+            DecodeStep::Emit(Event::None, 2)
+        );
+        assert_eq!(
+            dec6.decode(b"0;10;", false),
+            DecodeStep::Emit(Event::None, 5)
+        );
         assert_eq!(dec6.decode(b"5My", false), DecodeStep::Emit(Event::None, 2));
-        assert_eq!(dec6.decode(b"y", false), DecodeStep::Emit(Event::Char('y'), 1));
+        assert_eq!(
+            dec6.decode(b"y", false),
+            DecodeStep::Emit(Event::Char('y'), 1)
+        );
 
         // Esc (timeout) followed by ordinary `[<tag>]` MUST NOT drop any character.
         let mut dec7 = InputDecoder::new();
@@ -1226,9 +1544,18 @@ mod tests {
         assert_eq!(dec8.decode(b"[", false), DecodeStep::NeedMore);
         assert_eq!(dec8.decode(b"[<", false), DecodeStep::Emit(Event::None, 2));
         assert_eq!(dec8.idle_timeout_ms(), 250);
-        assert_eq!(dec8.decode(b"t", false), DecodeStep::Emit(Event::Char('['), 0));
-        assert_eq!(dec8.decode(b"t", false), DecodeStep::Emit(Event::Char('<'), 0));
-        assert_eq!(dec8.decode(b"t", false), DecodeStep::Emit(Event::Char('t'), 1));
+        assert_eq!(
+            dec8.decode(b"t", false),
+            DecodeStep::Emit(Event::Char('['), 0)
+        );
+        assert_eq!(
+            dec8.decode(b"t", false),
+            DecodeStep::Emit(Event::Char('<'), 0)
+        );
+        assert_eq!(
+            dec8.decode(b"t", false),
+            DecodeStep::Emit(Event::Char('t'), 1)
+        );
 
         // Esc (timeout) followed by `[<` stays tentative across short pause, then replays `[` and `<` on 250 ms idle expiry!
         let mut dec9 = InputDecoder::new();
@@ -1237,8 +1564,14 @@ mod tests {
         assert_eq!(dec9.idle_timeout_ms(), 250);
         dec9.on_idle_timeout();
         assert!(dec9.has_replay());
-        assert_eq!(dec9.decode(b"", false), DecodeStep::Emit(Event::Char('['), 0));
-        assert_eq!(dec9.decode(b"", false), DecodeStep::Emit(Event::Char('<'), 0));
+        assert_eq!(
+            dec9.decode(b"", false),
+            DecodeStep::Emit(Event::Char('['), 0)
+        );
+        assert_eq!(
+            dec9.decode(b"", false),
+            DecodeStep::Emit(Event::Char('<'), 0)
+        );
         assert!(!dec9.has_replay());
 
         // Normal typing of `[<` WITHOUT preceding lone ESC remains ordinary characters.
@@ -1303,8 +1636,14 @@ mod tests {
         assert_eq!(out, "a\nbcd");
         // And while paste_tainted, unterminated SGR + Ctrl-Q MUST STILL drop Ctrl-Q + suffix safely!
         assert!(dec.is_paste_tainted());
-        assert_eq!(dec.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
-        assert_eq!(dec.decode(b"\x115M", false), DecodeStep::Emit(Event::None, 3));
+        assert_eq!(
+            dec.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
+        assert_eq!(
+            dec.decode(b"\x115M", false),
+            DecodeStep::Emit(Event::None, 3)
+        );
     }
 
     #[test]
@@ -1312,7 +1651,10 @@ mod tests {
         let mut dec = InputDecoder::new();
         // Enter paste, send complete + overlong SGR mouse reports surrounded by pasted text.
         // MUST emit zero Event::Mouse AND zero leaked PasteChar from mouse framing!
-        assert_eq!(dec.decode(b"\x1b[200~", false), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[200~", false),
+            DecodeStep::Emit(Event::None, 6)
+        );
         let mut inner = Vec::from(b"A\x1b[<0;10;5M\x1b[<32;20;5M\x1b[<0;20;5m\x1b[<".as_slice());
         inner.extend_from_slice(&[b'0'; 45]);
         inner.extend_from_slice(b";99;88MB");
@@ -1332,7 +1674,14 @@ mod tests {
         assert_eq!(pasted, "AB", "SGR mouse bytes leaked into PasteChar!");
 
         // Split-across-reads SGR mouse report inside paste + unterminated SGR before PASTE_END.
-        let chunks: &[&[u8]] = &[b"C\x1b", b"[", b"<0;1", b"0;5", b"MD\x1b[<0;9", b"\x1b[201~"];
+        let chunks: &[&[u8]] = &[
+            b"C\x1b",
+            b"[",
+            b"<0;1",
+            b"0;5",
+            b"MD\x1b[<0;9",
+            b"\x1b[201~",
+        ];
         let mut buf = Vec::new();
         let mut saw_end = false;
         for &c in chunks {
@@ -1355,8 +1704,14 @@ mod tests {
                 }
             }
         }
-        assert!(buf.is_empty() && saw_end, "paste did not terminate cleanly after split SGR");
-        assert_eq!(pasted, "ABCD", "split SGR mouse leaked PasteChar inside paste!");
+        assert!(
+            buf.is_empty() && saw_end,
+            "paste did not terminate cleanly after split SGR"
+        );
+        assert_eq!(
+            pasted, "ABCD",
+            "split SGR mouse leaked PasteChar inside paste!"
+        );
         assert!(dec.is_paste_tainted());
 
         // Same-burst and follow-up queued mouse events while paste_tainted MUST be dropped!
@@ -1367,11 +1722,17 @@ mod tests {
             b"\x1b[<64;10;5M",
             b"\x1b[<65;10;5M",
         ] {
-            assert_eq!(dec.decode(seq, false), DecodeStep::Emit(Event::None, seq.len()));
+            assert_eq!(
+                dec.decode(seq, false),
+                DecodeStep::Emit(Event::None, seq.len())
+            );
         }
         // Split SGR mouse arriving while paste_tainted waits cleanly then drops without firing
         assert_eq!(dec.decode(b"\x1b[<0;1", false), DecodeStep::NeedMore);
-        assert_eq!(dec.decode(b"\x1b[<0;10;5M", false), DecodeStep::Emit(Event::None, 10));
+        assert_eq!(
+            dec.decode(b"\x1b[<0;10;5M", false),
+            DecodeStep::Emit(Event::None, 10)
+        );
         assert!(dec.is_paste_tainted());
 
         // Once paste taint drains idle, mouse events decode normally again
@@ -1406,7 +1767,10 @@ mod tests {
         assert_eq!(dec.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(drain_with(&mut dec, b"[<0;", false), vec![]);
         assert_eq!(dec.idle_timeout_ms(), 250);
-        assert_eq!(drain_with(&mut dec, b"10;5MZ", false), vec![Event::Char('Z')]);
+        assert_eq!(
+            drain_with(&mut dec, b"10;5MZ", false),
+            vec![Event::Char('Z')]
+        );
         assert_eq!(dec.idle_timeout_ms(), -1);
 
         // 1b. 4-chunk delayed SGR (`\x1b` -> `[<0` -> `;10` -> `;5mW`) across repeated pauses.
@@ -1414,13 +1778,19 @@ mod tests {
         assert_eq!(dec4.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(drain_with(&mut dec4, b"[<0", false), vec![]);
         assert_eq!(drain_with(&mut dec4, b";10", false), vec![]);
-        assert_eq!(drain_with(&mut dec4, b";5mW", false), vec![Event::Char('W')]);
+        assert_eq!(
+            drain_with(&mut dec4, b";5mW", false),
+            vec![Event::Char('W')]
+        );
         assert_eq!(dec4.idle_timeout_ms(), -1);
 
         // 1c. Delayed SGR after lone ESC interrupted by Tab (single-chunk and split) preserves Tab
         // without replaying `[<0;` or `10;5M` as text.
         let mut dec_tab = InputDecoder::new();
-        assert_eq!(dec_tab.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
+        assert_eq!(
+            dec_tab.decode(b"\x1b", true),
+            DecodeStep::Emit(Event::Esc, 1)
+        );
         assert_eq!(
             drain_with(&mut dec_tab, b"[<0;\t10;5MZ", false),
             vec![Event::Tab, Event::Char('Z')]
@@ -1428,7 +1798,10 @@ mod tests {
         assert_eq!(dec_tab.idle_timeout_ms(), -1);
 
         let mut dec_tab2 = InputDecoder::new();
-        assert_eq!(dec_tab2.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
+        assert_eq!(
+            dec_tab2.decode(b"\x1b", true),
+            DecodeStep::Emit(Event::Esc, 1)
+        );
         assert_eq!(drain_with(&mut dec_tab2, b"[<0;", false), vec![]);
         assert_eq!(
             drain_with(&mut dec_tab2, b"\t10;5mQ", false),
@@ -1444,16 +1817,27 @@ mod tests {
 
         // 1d. Ordinary text after lone ESC (`[<tag>]`, `[<1]`) stays untouched.
         let mut dec_lit = InputDecoder::new();
-        assert_eq!(dec_lit.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
+        assert_eq!(
+            dec_lit.decode(b"\x1b", true),
+            DecodeStep::Emit(Event::Esc, 1)
+        );
         assert_eq!(
             drain_with(&mut dec_lit, b"[<1]", false),
-            vec![Event::Char('['), Event::Char('<'), Event::Char('1'), Event::Char(']')]
+            vec![
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Char('1'),
+                Event::Char(']')
+            ]
         );
 
         // 2a. Abandoned SGR (`\x1b[<0;10;` + timeout + Tab) followed by `hello` MUST NOT eat `'h'`,
         // and followed by `Make` (before row digits!) MUST NOT eat `'M'`, nor UTF-8 `'é'`.
         let mut dec_ab = InputDecoder::new();
-        assert_eq!(dec_ab.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec_ab.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(dec_ab.idle_timeout_ms(), 250);
         assert_eq!(
             drain_with(&mut dec_ab, b"\thello", false),
@@ -1468,28 +1852,53 @@ mod tests {
         );
         assert_eq!(dec_ab.idle_timeout_ms(), -1);
 
-        assert_eq!(dec_ab.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec_ab.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(
             drain_with(&mut dec_ab, b"Make", false),
-            vec![Event::Char('M'), Event::Char('a'), Event::Char('k'), Event::Char('e')]
+            vec![
+                Event::Char('M'),
+                Event::Char('a'),
+                Event::Char('k'),
+                Event::Char('e')
+            ]
         );
 
-        assert_eq!(dec_ab.decode(b"\x1b[<0;10;5", true), DecodeStep::Emit(Event::None, 9));
-        assert_eq!(drain_with(&mut dec_ab, "é".as_bytes(), false), vec![Event::Char('é')]);
+        assert_eq!(
+            dec_ab.decode(b"\x1b[<0;10;5", true),
+            DecodeStep::Emit(Event::None, 9)
+        );
+        assert_eq!(
+            drain_with(&mut dec_ab, "é".as_bytes(), false),
+            vec![Event::Char('é')]
+        );
 
         // 2b. Bounded idle expiry: abandoned `\x1b[<0;10;5` clears on 250 ms idle timeout so later
         // `Make` or `500` is NEVER consumed.
         let mut dec_idle = InputDecoder::new();
-        assert_eq!(dec_idle.decode(b"\x1b[<0;10;5", true), DecodeStep::Emit(Event::None, 9));
+        assert_eq!(
+            dec_idle.decode(b"\x1b[<0;10;5", true),
+            DecodeStep::Emit(Event::None, 9)
+        );
         assert_eq!(dec_idle.idle_timeout_ms(), 250);
         dec_idle.on_idle_timeout();
         assert_eq!(dec_idle.idle_timeout_ms(), -1);
         assert_eq!(
             drain_with(&mut dec_idle, b"Make", false),
-            vec![Event::Char('M'), Event::Char('a'), Event::Char('k'), Event::Char('e')]
+            vec![
+                Event::Char('M'),
+                Event::Char('a'),
+                Event::Char('k'),
+                Event::Char('e')
+            ]
         );
 
-        assert_eq!(dec_idle.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec_idle.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(dec_idle.idle_timeout_ms(), 250);
         dec_idle.on_idle_timeout();
         assert_eq!(
@@ -1499,10 +1908,16 @@ mod tests {
 
         // 2c. Paste taint takes 50 ms priority and also clears abandoned sgr_state outside active paste.
         let mut dec_pt = InputDecoder::new();
-        assert_eq!(dec_pt.decode(b"\x1b[200~a\x1b[201~", true), DecodeStep::Emit(Event::None, 6));
+        assert_eq!(
+            dec_pt.decode(b"\x1b[200~a\x1b[201~", true),
+            DecodeStep::Emit(Event::None, 6)
+        );
         let _ = drain_with(&mut dec_pt, b"a\x1b[201~", true);
         assert!(dec_pt.is_paste_tainted());
-        assert_eq!(dec_pt.decode(b"\x1b[<0;10;5", true), DecodeStep::Emit(Event::None, 9));
+        assert_eq!(
+            dec_pt.decode(b"\x1b[<0;10;5", true),
+            DecodeStep::Emit(Event::None, 9)
+        );
         assert_eq!(dec_pt.idle_timeout_ms(), 50);
         dec_pt.on_idle_timeout();
         assert!(!dec_pt.is_paste_tainted());
@@ -1530,9 +1945,16 @@ mod tests {
 
         // Active bracketed paste MUST NOT expire sgr_state on the 250 ms idle timer.
         let mut dec_p = InputDecoder::new();
-        assert_eq!(drain_with(&mut dec_p, b"\x1b[200~A\x1b[<0;10;", false), vec![Event::PasteChar('A')]);
+        assert_eq!(
+            drain_with(&mut dec_p, b"\x1b[200~A\x1b[<0;10;", false),
+            vec![Event::PasteChar('A')]
+        );
         assert!(dec_p.in_paste());
-        assert_eq!(dec_p.idle_timeout_ms(), -1, "sgr_state must NOT arm 250 ms expiry inside paste");
+        assert_eq!(
+            dec_p.idle_timeout_ms(),
+            -1,
+            "sgr_state must NOT arm 250 ms expiry inside paste"
+        );
         dec_p.on_idle_timeout(); // even if called defensively, active paste preserves sgr_state
         assert_eq!(
             drain_with(&mut dec_p, b"5MB\x1b[201~", false),
@@ -1540,7 +1962,10 @@ mod tests {
         );
         // Second paste entered while paste_tainted clears taint (50 ms) without clearing sgr_state.
         assert!(dec_p.is_paste_tainted());
-        assert_eq!(drain_with(&mut dec_p, b"\x1b[200~\x1b[<0;10;", false), vec![]);
+        assert_eq!(
+            drain_with(&mut dec_p, b"\x1b[200~\x1b[<0;10;", false),
+            vec![]
+        );
         assert!(dec_p.in_paste() && dec_p.is_paste_tainted());
         assert_eq!(dec_p.idle_timeout_ms(), 50);
         dec_p.on_idle_timeout();
@@ -1564,14 +1989,20 @@ mod tests {
         );
         // Split malformed SGR missing row field inside paste:
         dec_m.clear_paste_taint();
-        assert_eq!(drain_with(&mut dec_m, b"\x1b[200~R\x1b[<0;10;", false), vec![Event::PasteChar('R')]);
+        assert_eq!(
+            drain_with(&mut dec_m, b"\x1b[200~R\x1b[<0;10;", false),
+            vec![Event::PasteChar('R')]
+        );
         assert_eq!(
             drain_with(&mut dec_m, b"MS\x1b[201~", false),
             vec![Event::PasteChar('S'), Event::PasteEnd]
         );
         // Outside paste: abandoned `\x1b[<0;10;` + Tab + `hello` still inserts `\thello`.
         dec_m.clear_paste_taint();
-        assert_eq!(dec_m.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec_m.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(
             drain_with(&mut dec_m, b"\thello", false),
             vec![
@@ -1589,19 +2020,28 @@ mod tests {
         assert_eq!(d1.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(drain_with(&mut d1, b"[<", false), vec![]);
         assert_eq!(d1.idle_timeout_ms(), 250);
-        assert_eq!(drain_with(&mut d1, b"0;10;5MW", false), vec![Event::Char('W')]);
+        assert_eq!(
+            drain_with(&mut d1, b"0;10;5MW", false),
+            vec![Event::Char('W')]
+        );
         assert_eq!(d1.idle_timeout_ms(), -1);
 
         // `Esc` + timeout + `[<` + `Tab` + `0;10;5MW` (both single-chunk & split) -> Tab + 'W'.
         let mut d2 = InputDecoder::new();
         assert_eq!(d2.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
-        assert_eq!(drain_with(&mut d2, b"[<\t0;10;5MW", false), vec![Event::Tab, Event::Char('W')]);
+        assert_eq!(
+            drain_with(&mut d2, b"[<\t0;10;5MW", false),
+            vec![Event::Tab, Event::Char('W')]
+        );
         let mut d2s = InputDecoder::new();
         assert_eq!(d2s.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(drain_with(&mut d2s, b"[<", false), vec![]);
         assert_eq!(drain_with(&mut d2s, b"\t", false), vec![]);
         assert_eq!(d2s.idle_timeout_ms(), 250);
-        assert_eq!(drain_with(&mut d2s, b"0;10;5MW", false), vec![Event::Tab, Event::Char('W')]);
+        assert_eq!(
+            drain_with(&mut d2s, b"0;10;5MW", false),
+            vec![Event::Tab, Event::Char('W')]
+        );
 
         // `Esc` + timeout + `[<1` + pause (<250 ms) + `]` -> replays exact `"[<1]"`.
         let mut d3 = InputDecoder::new();
@@ -1610,7 +2050,12 @@ mod tests {
         assert_eq!(d3.idle_timeout_ms(), 250);
         assert_eq!(
             drain_with(&mut d3, b"]", false),
-            vec![Event::Char('['), Event::Char('<'), Event::Char('1'), Event::Char(']')]
+            vec![
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Char('1'),
+                Event::Char(']')
+            ]
         );
         assert_eq!(d3.idle_timeout_ms(), -1);
 
@@ -1642,7 +2087,12 @@ mod tests {
         assert_eq!(drain_with(&mut d3x, b"[<1", false), vec![]);
         assert_eq!(
             drain_with(&mut d3x, b"\x1b[A", false),
-            vec![Event::Char('['), Event::Char('<'), Event::Char('1'), Event::Up]
+            vec![
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Char('1'),
+                Event::Up
+            ]
         );
 
         // `Esc` + timeout + `[<tag>]` (single-chunk and split) -> exact `"[<tag>]"`.
@@ -1664,7 +2114,10 @@ mod tests {
         let mut d5 = InputDecoder::new();
         assert_eq!(d5.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(drain_with(&mut d5, b"[<65;1234;", false), vec![]);
-        assert_eq!(drain_with(&mut d5, b"5678MZ", false), vec![Event::Char('Z')]);
+        assert_eq!(
+            drain_with(&mut d5, b"5678MZ", false),
+            vec![Event::Char('Z')]
+        );
     }
 
     #[test]
@@ -1725,7 +2178,12 @@ mod tests {
             assert_eq!(drain_with(&mut dec, bs, false), vec![]);
             assert_eq!(
                 drain_with(&mut dec, b"]", false),
-                vec![Event::Char('['), Event::Char('<'), Event::Backspace, Event::Char(']')]
+                vec![
+                    Event::Char('['),
+                    Event::Char('<'),
+                    Event::Backspace,
+                    Event::Char(']')
+                ]
             );
         }
         // `Esc` timeout + `[<` + Tab + `]` preserves exact `[<\t]` order!
@@ -1733,7 +2191,12 @@ mod tests {
         assert_eq!(dt.decode(b"\x1b", true), DecodeStep::Emit(Event::Esc, 1));
         assert_eq!(
             drain_with(&mut dt, b"[<\t]", false),
-            vec![Event::Char('['), Event::Char('<'), Event::Tab, Event::Char(']')]
+            vec![
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Tab,
+                Event::Char(']')
+            ]
         );
         // `Esc` timeout + `[<` + Tab + BEL (no-op) + `0;10;5MW` drops SGR + BEL and keeps Tab + 'W'.
         let mut dm = InputDecoder::new();
@@ -1798,23 +2261,50 @@ mod tests {
         }
 
         // 3a. EOF while `[<1` is tentative -> replays `[`, `<`, `1`, then QuitSignal (0 polls after EOF!).
-        let (evs, after) = run_reader(&[Step::Bytes(b"\x1b"), Step::Timeout, Step::Bytes(b"[<1"), Step::Eof]);
+        let (evs, after) = run_reader(&[
+            Step::Bytes(b"\x1b"),
+            Step::Timeout,
+            Step::Bytes(b"[<1"),
+            Step::Eof,
+        ]);
         assert_eq!(
             evs,
-            vec![Event::Esc, Event::Char('['), Event::Char('<'), Event::Char('1'), Event::QuitSignal]
+            vec![
+                Event::Esc,
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Char('1'),
+                Event::QuitSignal
+            ]
         );
         assert_eq!(after, 0, "InputReader must never poll again after EOF");
 
         // 3b. EOF during `NeedMore` on bare `[` after lone ESC -> emits `[`, then QuitSignal.
-        let (evs_b, after_b) = run_reader(&[Step::Bytes(b"\x1b"), Step::Timeout, Step::Bytes(b"["), Step::Eof]);
+        let (evs_b, after_b) = run_reader(&[
+            Step::Bytes(b"\x1b"),
+            Step::Timeout,
+            Step::Bytes(b"["),
+            Step::Eof,
+        ]);
         assert_eq!(evs_b, vec![Event::Esc, Event::Char('['), Event::QuitSignal]);
         assert_eq!(after_b, 0);
 
         // 3c. EOF while `[<\x7f` is tentative -> replays `[`, `<`, Backspace, then QuitSignal.
-        let (evs_c, after_c) = run_reader(&[Step::Bytes(b"\x1b"), Step::Timeout, Step::Bytes(b"[<\x7f"), Step::Eof]);
+        let (evs_c, after_c) = run_reader(&[
+            Step::Bytes(b"\x1b"),
+            Step::Timeout,
+            Step::Bytes(b"[<\x7f"),
+            Step::Eof,
+        ]);
         assert_eq!(
             evs_c,
-            vec![Event::Esc, Event::Char('['), Event::Char('<'), Event::Backspace, Event::QuitSignal]
+            vec![
+                Event::Esc,
+                Event::Char('['),
+                Event::Char('<'),
+                Event::Backspace,
+                Event::QuitSignal
+            ]
         );
         assert_eq!(after_c, 0);
 
@@ -1849,12 +2339,17 @@ mod tests {
         dp.clear_paste_taint();
         assert_eq!(
             drain_with(&mut dp, "\x1b[200~A\x1b[<0;1é\x1b[201~".as_bytes(), false),
-            vec![Event::PasteChar('A'), Event::PasteChar('é'), Event::PasteEnd]
+            vec![
+                Event::PasteChar('A'),
+                Event::PasteChar('é'),
+                Event::PasteEnd
+            ]
         );
     }
 
     enum ReaderStep<'a> {
         Bytes(&'a [u8]),
+        Retry,
         Timeout,
         Eof,
     }
@@ -1890,6 +2385,7 @@ mod tests {
                             s.len += bytes.len();
                             FillResult::Read
                         }
+                        ReaderStep::Retry => FillResult::Retry,
                         ReaderStep::Timeout => FillResult::Timeout,
                         ReaderStep::Eof => {
                             saw_eof = true;
@@ -1904,6 +2400,36 @@ mod tests {
             }
         }
         (events, calls_after_eof)
+    }
+
+    #[test]
+    fn retries_neither_finish_partial_keys_nor_clear_the_paste_guard() {
+        use ReaderStep::*;
+        let (events, after_eof) = run_input_state(&[
+            Retry,
+            Bytes(b"\x1b"),
+            Retry,
+            Bytes(b"[A"),
+            Bytes(b"\x1b[20"),
+            Timeout,
+            Bytes(b"0~x\x1b[201~"),
+            Retry,
+            Bytes(b"\x13"),
+            Timeout,
+            Bytes(b"\x13"),
+            Eof,
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Up,
+                Event::PasteChar('x'),
+                Event::PasteEnd,
+                Event::CtrlS,
+                Event::QuitSignal
+            ]
+        );
+        assert_eq!(after_eof, 0);
     }
 
     fn drain_decoder(dec: &mut InputDecoder, mut data: &[u8], final_chunk: bool) -> Vec<Event> {
@@ -1930,7 +2456,8 @@ mod tests {
             b"\x1b[200~A\x1b[201",
             b"\x1b[200~A\x1b",
         ] {
-            let (evs, after_eof) = run_input_state(&[ReaderStep::Bytes(truncated), ReaderStep::Eof]);
+            let (evs, after_eof) =
+                run_input_state(&[ReaderStep::Bytes(truncated), ReaderStep::Eof]);
             assert_eq!(
                 evs,
                 vec![Event::PasteChar('A'), Event::QuitSignal],
@@ -2008,21 +2535,41 @@ mod tests {
         // Direct InputDecoder check proving malformed paste-CSI state cannot be promoted back
         // to SGR_READY_TERM even if paste taint clears without on_idle_timeout().
         let mut dec = InputDecoder::new();
-        assert_eq!(dec.decode(b"\x1b[201~", false), DecodeStep::Emit(Event::PasteEnd, 6));
+        assert_eq!(
+            dec.decode(b"\x1b[201~", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
         assert!(dec.is_paste_tainted());
-        assert_eq!(dec.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
+        assert_eq!(
+            dec.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
         assert_eq!(dec.decode(b":5", false), DecodeStep::Emit(Event::None, 2));
         dec.clear_paste_taint();
         assert_eq!(
             drain_decoder(&mut dec, b"Make", false),
-            vec![Event::Char('M'), Event::Char('a'), Event::Char('k'), Event::Char('e')]
+            vec![
+                Event::Char('M'),
+                Event::Char('a'),
+                Event::Char('k'),
+                Event::Char('e')
+            ]
         );
 
         // Digits after malformed paste-CSI once paste taint clears must also pass intact.
         let mut dec_num = InputDecoder::new();
-        assert_eq!(dec_num.decode(b"\x1b[201~", false), DecodeStep::Emit(Event::PasteEnd, 6));
-        assert_eq!(dec_num.decode(b"\x1b[<0;10;", true), DecodeStep::Emit(Event::None, 8));
-        assert_eq!(dec_num.decode(b":5", false), DecodeStep::Emit(Event::None, 2));
+        assert_eq!(
+            dec_num.decode(b"\x1b[201~", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
+        assert_eq!(
+            dec_num.decode(b"\x1b[<0;10;", true),
+            DecodeStep::Emit(Event::None, 8)
+        );
+        assert_eq!(
+            dec_num.decode(b":5", false),
+            DecodeStep::Emit(Event::None, 2)
+        );
         dec_num.clear_paste_taint();
         assert_eq!(
             drain_decoder(&mut dec_num, b"500", false),
@@ -2058,15 +2605,26 @@ mod tests {
 
         // Direct InputDecoder check: on_idle_timeout() clears both paste_tainted and sgr_state.
         let mut dec = InputDecoder::new();
-        assert_eq!(dec.decode(b"\x1b[201~", false), DecodeStep::Emit(Event::PasteEnd, 6));
-        assert_eq!(dec.decode(b"\x1b[<0;10;5", true), DecodeStep::Emit(Event::None, 9));
+        assert_eq!(
+            dec.decode(b"\x1b[201~", false),
+            DecodeStep::Emit(Event::PasteEnd, 6)
+        );
+        assert_eq!(
+            dec.decode(b"\x1b[<0;10;5", true),
+            DecodeStep::Emit(Event::None, 9)
+        );
         assert_eq!(dec.idle_timeout_ms(), 50);
         dec.on_idle_timeout();
         assert!(!dec.is_paste_tainted());
         assert_eq!(dec.idle_timeout_ms(), -1);
         assert_eq!(
             drain_decoder(&mut dec, b"Make", false),
-            vec![Event::Char('M'), Event::Char('a'), Event::Char('k'), Event::Char('e')]
+            vec![
+                Event::Char('M'),
+                Event::Char('a'),
+                Event::Char('k'),
+                Event::Char('e')
+            ]
         );
 
         // Active paste (`in_paste == true`) malformed CSI discard still discards cleanly
@@ -2074,7 +2632,11 @@ mod tests {
         let mut dec_p = InputDecoder::new();
         assert_eq!(
             drain_decoder(&mut dec_p, b"\x1b[200~A\x1b[<0;10;:5MB\x1b[201~", false),
-            vec![Event::PasteChar('A'), Event::PasteChar('B'), Event::PasteEnd]
+            vec![
+                Event::PasteChar('A'),
+                Event::PasteChar('B'),
+                Event::PasteEnd
+            ]
         );
         dec_p.on_idle_timeout();
         assert_eq!(

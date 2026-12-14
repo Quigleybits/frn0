@@ -46,6 +46,7 @@ use frn0::{
     xattr_snap_next,
 };
 
+use crate::Status;
 use crate::sys::{
     AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_REMOVEDIR, AT_SYMLINK_FOLLOW,
     AT_SYMLINK_NOFOLLOW, ChildErr, EACCES, EBADF, EEXIST, EINVAL, EISDIR, ELOOP, ENODATA, ENOENT,
@@ -142,7 +143,7 @@ impl FileId {
 }
 
 pub struct SaveOutcome {
-    pub note: Option<&'static [u8]>,
+    pub note: Status,
     pub has_warning: bool,
 }
 
@@ -245,68 +246,56 @@ impl FsError {
         )
     }
 
-    #[inline(never)]
-    pub fn short_msg(self) -> &'static [u8] {
-        // Packed NUL-separated table indexed by FsError discriminant (zero relocations!).
-        const MSGS: &[u8] = b"\
-openat2 unsupported\0\
-refused: landlock required\0\
-refused: invalid path\0\
-refused: symlink blocked (openat2)\0\
-refused: mount mismatch\0\
-refused: parent moved\0\
-refused: non-regular file\0\
-refused: not a directory\0\
-not found\0\
-permission denied\0\
-file changed on disk!\0\
-save unverified (kept dirty; check .frn0-s.*)\0\
-hard-linked file (refused)\0\
-refused: xattr/ACL failed\0\
-refused: no O_TMPFILE/EXCHANGE\0\
-already exists\0\
-i/o error\0\
-worker failed\0\
-rename unverified (reloaded)\0\
-create unverified (reloaded)\0\
-no home folder for Trash\0\
-Trash is inside this folder\0\
-Trash folder not private/owned\0\
-cannot Trash across file systems\0\
-delete unverified (check Trash)\0\
-desktop entries are not launched externally\0\
-the path has an unsafe character\0\
-symlink points outside folder\0\
-fatal signal mask failure\0";
-        packed_str(MSGS, self as usize, b"i/o error")
+    pub fn short_msg(self) -> Status {
+        Status(1 + self as u8)
     }
 }
 
+// A checked byte per errno through ELOOP. Check the full i32 before indexing
+// so negative or larger errors cannot alias a known code.
 #[inline(never)]
-fn packed_str(table: &'static [u8], index: usize, fallback: &'static [u8]) -> &'static [u8] {
-    let mut pos = 0usize;
-    let mut cur = fallback;
-    for _ in 0..=index {
-        if let Some(m) = next_cstr(table, &mut pos) {
-            cur = m;
-        }
+const fn map_errno(err: i32) -> FsError {
+    const ERRORS: [FsError; ELOOP as usize + 1] = {
+        let mut errors = [FsError::Io; ELOOP as usize + 1];
+        errors[ENOSYS as usize] = FsError::Openat2Unsupported;
+        errors[ELOOP as usize] = FsError::SymlinkBlocked;
+        errors[EXDEV as usize] = FsError::MountMismatch;
+        errors[ENOENT as usize] = FsError::NotFound;
+        errors[EEXIST as usize] = FsError::AlreadyExists;
+        errors[EACCES as usize] = FsError::PermissionDenied;
+        errors[EPERM as usize] = FsError::PermissionDenied;
+        errors[EROFS as usize] = FsError::PermissionDenied;
+        errors[ENOTDIR as usize] = FsError::NotDirectory;
+        errors
+    };
+    if err >= 0 && err <= ELOOP {
+        ERRORS[err as usize]
+    } else {
+        FsError::Io
     }
-    cur
 }
 
-#[inline(never)]
-fn map_errno(err: i32) -> FsError {
-    match err {
-        ENOSYS => FsError::Openat2Unsupported,
-        ELOOP => FsError::SymlinkBlocked,
-        EXDEV => FsError::MountMismatch,
-        ENOENT => FsError::NotFound,
-        EEXIST => FsError::AlreadyExists,
-        EACCES | EPERM | EROFS => FsError::PermissionDenied,
-        ENOTDIR => FsError::NotDirectory,
-        _ => FsError::Io,
+// This module belongs to the freestanding binary. Check the original mapping
+// at compile time, including values that would alias a valid errno if narrowed.
+const _: () = {
+    let mut err = -255;
+    while err <= 511 {
+        let mapped = map_errno(err);
+        assert!(match err {
+            ENOSYS => matches!(mapped, FsError::Openat2Unsupported),
+            ELOOP => matches!(mapped, FsError::SymlinkBlocked),
+            EXDEV => matches!(mapped, FsError::MountMismatch),
+            ENOENT => matches!(mapped, FsError::NotFound),
+            EEXIST => matches!(mapped, FsError::AlreadyExists),
+            EACCES | EPERM | EROFS => matches!(mapped, FsError::PermissionDenied),
+            ENOTDIR => matches!(mapped, FsError::NotDirectory),
+            _ => matches!(mapped, FsError::Io),
+        });
+        err += 1;
     }
-}
+    assert!(matches!(map_errno(i32::MIN), FsError::Io));
+    assert!(matches!(map_errno(i32::MAX), FsError::Io));
+};
 
 #[inline(never)]
 fn map_xattr_errno(err: i32) -> FsError {
@@ -365,7 +354,11 @@ impl RootDir {
     /// Resolves and verifies the live canonical absolute path of `self.fd` via
     /// `/proc/self/fd/<fd>` + `openat2(RESOLVE_NO_SYMLINKS)` identity check.
     #[inline(never)]
-    pub fn resolve_live_root_abs(&self, out: &mut [u8], st_out: &mut FileId) -> Result<usize, FsError> {
+    pub fn resolve_live_root_abs(
+        &self,
+        out: &mut [u8],
+        st_out: &mut FileId,
+    ) -> Result<usize, FsError> {
         resolve_live_fd_abs(self.fd.raw(), self.mnt_id_flag, self.mnt_id, out, st_out)
     }
 
@@ -397,12 +390,13 @@ impl RootDir {
         )
         .map_err(CopyResolveErr::Fs)?;
         if !parent_st.matches_inode(&pin.parent_id)
-            || !is_path_ancestor_or_eq(&root_buf[..root_len], &parent_buf[..parent_len])
+            || !is_path_ancestor_or_eq(crate::checked_prefix(root_buf, root_len), crate::checked_prefix(parent_buf, parent_len))
         {
             return Err(CopyResolveErr::Fs(FsError::ParentMoved));
         }
         *parent_pin_out = parent_st.inode();
-        let abs_len = join_abs(&parent_buf[..parent_len], leaf, out).ok_or(CopyResolveErr::TooLarge)?;
+        let abs_len =
+            join_abs(crate::checked_prefix(parent_buf, parent_len), leaf, out).ok_or(CopyResolveErr::TooLarge)?;
         Ok((parent_len, abs_len))
     }
 
@@ -450,20 +444,24 @@ impl RootDir {
             if root_len > out.len() {
                 return Err(CopyResolveErr::TooLarge);
             }
-            return Ok(frn0::copy_trunc(out, &root_buf[..root_len]));
+            return Ok(frn0::copy_trunc(out, crate::checked_prefix(root_buf, root_len)));
         };
 
         let Some((parent_rel, basename)) = split_parent_basename(rel) else {
             return Err(CopyResolveErr::Fs(FsError::InvalidPath));
         };
-        let pin = self.pin_item(parent_rel, basename).map_err(CopyResolveErr::Fs)?;
+        let pin = self
+            .pin_item(parent_rel, basename)
+            .map_err(CopyResolveErr::Fs)?;
         if let Some(want) = expected_item {
             if pin.item_id != *want {
                 return Err(CopyResolveErr::Fs(FsError::ChangedOnDisk));
             }
         }
         let len = self.resolve_pinned_abs(&pin, basename, out, root_buf, parent_buf)?;
-        if self.verify_parent_contained(parent_rel, &pin.parent_id).is_err()
+        if self
+            .verify_parent_contained(parent_rel, &pin.parent_id)
+            .is_err()
             || !self.child_is_inode(pin.parent_fd.raw(), basename, &pin.item_id)
         {
             return Err(CopyResolveErr::Fs(FsError::ParentMoved));
@@ -683,7 +681,13 @@ impl RootDir {
         .map(|()| {
             let mask_ok =
                 (stx.stx_mask & STATX_TYPE) != 0 && (stx.stx_mask & self.mnt_id_flag) != 0;
-            (stx.stx_mode, stx.stx_dev_major, stx.stx_dev_minor, stx.stx_mnt_id, mask_ok)
+            (
+                stx.stx_mode,
+                stx.stx_dev_major,
+                stx.stx_dev_minor,
+                stx.stx_mnt_id,
+                mask_ok,
+            )
         });
         classify_dt_unknown_statx(
             res,
@@ -700,12 +704,8 @@ impl RootDir {
     #[inline(never)]
     pub fn open_regular_file(&self, rel: &[u8], out: &mut FileId) -> Result<OwnedFd, FsError> {
         let mut pin_st = FileId::zeroed();
-        let pin_fd = self.open_contained(
-            rel,
-            O_PATH | O_NOFOLLOW | O_CLOEXEC,
-            Want::REG,
-            &mut pin_st,
-        )?;
+        let pin_fd =
+            self.open_contained(rel, O_PATH | O_NOFOLLOW | O_CLOEXEC, Want::REG, &mut pin_st)?;
         self.reopen_pinned_ro(&pin_fd, &pin_st, out)
     }
 
@@ -745,7 +745,12 @@ impl RootDir {
         xattr_snap: &mut [u8],
         staged_id: &mut FileId,
     ) -> Result<(OwnedFd, (usize, usize)), FsError> {
-        let tmp_raw = match openat2_contained(self.fd.raw(), parent_rel, O_TMPFILE | O_RDWR | O_CLOEXEC, 0o600) {
+        let tmp_raw = match openat2_contained(
+            self.fd.raw(),
+            parent_rel,
+            O_TMPFILE | O_RDWR | O_CLOEXEC,
+            0o600,
+        ) {
             Ok(fd) => fd,
             Err(EOPNOTSUPP) | Err(EINVAL) | Err(EISDIR) => {
                 return Err(FsError::ExchangeUnsupported);
@@ -777,8 +782,7 @@ impl RootDir {
         sys_fchmod(tmp_fd.raw(), (expected.mode & 0o0777) as u32).map_err(map_errno)?;
 
         // Install final source xattrs/ACLs, record lossless snapshot, and verify dst_fd byte-for-byte.
-        let snap_meta =
-            copy_and_snapshot_xattrs(orig_fd, tmp_fd.raw(), xattr_scratch, xattr_snap)?;
+        let snap_meta = copy_and_snapshot_xattrs(orig_fd, tmp_fd.raw(), xattr_scratch, xattr_snap)?;
 
         sys_fsync(tmp_fd.raw()).map_err(map_errno)?;
         self.stat_fd_into(tmp_fd.raw(), staged_id)?;
@@ -825,7 +829,7 @@ impl RootDir {
         if !created {
             return Err(FsError::Io);
         }
-        let priv_rel = &rel_buf[..plen];
+        let priv_rel = crate::checked_prefix(rel_buf, plen);
 
         let mut priv_child_st = FileId::zeroed();
         if let Ok(priv_fd) = self.open_contained(
@@ -834,7 +838,9 @@ impl RootDir {
             Want::DIR_OR_ROOT,
             priv_st_out,
         ) {
-            if self.stat_child_into(parent_fd, priv_name, &mut priv_child_st).is_ok()
+            if self
+                .stat_child_into(parent_fd, priv_name, &mut priv_child_st)
+                .is_ok()
                 && priv_st_out.same_inode(&priv_child_st)
                 && priv_st_out.uid == sys_geteuid()
                 && (priv_st_out.mode & 0o077) == 0
@@ -927,7 +933,8 @@ impl RootDir {
 
     #[inline(never)]
     fn verify_ctx_parent(&self, ctx: &StageCtx<'_>) -> bool {
-        self.verify_parent_contained(ctx.parent_rel, &ctx.parent_ino).is_ok()
+        self.verify_parent_contained(ctx.parent_rel, &ctx.parent_ino)
+            .is_ok()
     }
 
     /// Attempts freshly verified reverse `RENAME_EXCHANGE` rollback of a mutated
@@ -942,8 +949,14 @@ impl RootDir {
         let rolled_back = self.verify_ctx_parent(ctx)
             && self.staged_is(ctx, exp_ino)
             && self.child_is_inode(ctx.parent_fd, ctx.basename, stg_ino)
-            && sys_renameat2(ctx.priv_fd.raw(), b"s", ctx.parent_fd, ctx.basename, RENAME_EXCHANGE)
-                .is_ok()
+            && sys_renameat2(
+                ctx.priv_fd.raw(),
+                b"s",
+                ctx.parent_fd,
+                ctx.basename,
+                RENAME_EXCHANGE,
+            )
+            .is_ok()
             && self.stat_reg_into(ctx.rel_path, &mut st).is_ok()
             && st.same_inode(ctx.expected)
             && self.staged_is(ctx, stg_ino);
@@ -990,13 +1003,16 @@ impl RootDir {
             },
         )?;
         *new_id_out = reply.id;
-        const SAVE_NOTES: &[u8] =
-            b"saved (old temp kept)\0saved (dir fsync err)\0saved (temp kept + dir fsync err)\0";
-        let w = (reply.flags & 3) as usize;
-        let note = (w > 0).then(|| packed_str(SAVE_NOTES, w - 1, b"saved"));
+        let w = reply.flags & 3;
+        let note = match w {
+            1 => Status::KEPT,
+            2 => Status::SYNC,
+            3 => Status::BOTH,
+            _ => Status::SAVED,
+        };
         Ok(SaveOutcome {
             note,
-            has_warning: note.is_some(),
+            has_warning: w != 0,
         })
     }
 
@@ -1009,7 +1025,7 @@ impl RootDir {
         require_no_cap: bool,
         scratch: &mut [u8],
     ) -> bool {
-        let chunk_len = scratch.len().min(4096);
+        let chunk_len = scratch.len().min(32 * 1024);
         verify_fd_bytes(fd, bytes, &mut scratch[..chunk_len])
             && verify_fd_matches_xattr_snap(fd, snap, snap_count, require_no_cap, scratch).is_ok()
     }
@@ -1048,7 +1064,9 @@ impl RootDir {
 
         // 6b. Displaced original check (metadata + byte-for-byte pread vs opened baseline +
         //     lossless xattr snapshot) + freshly verified rollback on concurrent mutation.
-        let displaced_exact = self.stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_a).is_ok()
+        let displaced_exact = self
+            .stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_a)
+            .is_ok()
             && self.stat_fd_into(orig_fd, &mut st_b).is_ok()
             && st_a.same_across_exchange(ctx.expected)
             && st_b.same_across_exchange(ctx.expected)
@@ -1062,7 +1080,9 @@ impl RootDir {
             // 7a. Parent moved: preserve priv_fd/s untouched and keep editor dirty.
             return Some(FsError::Unverified);
         }
-        if self.stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_a).is_err()
+        if self
+            .stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_a)
+            .is_err()
             || !st_a.same_exact_single(&st_b)
         {
             // 7b-pre. Displaced original mutated between pre-scan stat and unlink:
@@ -1081,10 +1101,14 @@ impl RootDir {
             && stat_ok
             && self.verify_ctx_parent(ctx)
             && st_a.same_exact_single(&st_b)
-            && self.stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_c).is_ok()
+            && self
+                .stat_child_into(ctx.priv_fd.raw(), b"s", &mut st_c)
+                .is_ok()
             && st_c.same_exact_single(&st_b);
         let priv_named = !unlinked
-            && self.stat_child_into(ctx.parent_fd, ctx.priv_name, &mut st_priv).is_ok()
+            && self
+                .stat_child_into(ctx.parent_fd, ctx.priv_name, &mut st_priv)
+                .is_ok()
             && (st_priv.mode & S_IFMT) == S_IFDIR
             && st_priv.matches_inode(&ctx.priv_ino);
         match classify_save_cleanup(unlinked, stat_ok, st_a.nlink, staged_intact, priv_named) {
@@ -1157,7 +1181,7 @@ impl RootDir {
             xattr_snap,
             &mut staged_id,
         )?;
-        let snap = &xattr_snap[..snap_len];
+        let snap = crate::checked_prefix(xattr_snap, snap_len);
 
         // 4. Re-verify parent & target, then create a random private `0700` staging subdir
         //    bound to BOTH `parent_fd` and `root_fd/parent_rel`.
@@ -1224,7 +1248,9 @@ impl RootDir {
         // 7c. Final root-relative & open-fd destination check while `tmp_fd`, `priv_fd`, and
         //     `orig_fd` stay OPEN (prevents inode recycling before declaring save verified & clean).
         if fail_err.is_none()
-            && (self.verify_parent_contained(parent_rel, &parent_ino).is_err()
+            && (self
+                .verify_parent_contained(parent_rel, &parent_ino)
+                .is_err()
                 || !self.stat_reg_exact_single(rel_path, &inst_st)
                 || !self.stat_fd_exact_single(tmp_fd.raw(), &inst_st))
         {
@@ -1233,7 +1259,9 @@ impl RootDir {
         if fail_err.is_none() && retained_kind != 0 {
             let priv_ok = self.stat_fd_into(priv_fd.raw(), &mut st_a).is_ok()
                 && st_a.nlink > 0
-                && self.stat_child_into(parent_fd.raw(), &priv_name, &mut st_b).is_ok()
+                && self
+                    .stat_child_into(parent_fd.raw(), &priv_name, &mut st_b)
+                    .is_ok()
                 && (st_b.mode & S_IFMT) == S_IFDIR
                 && st_b.matches_inode(&priv_ino);
             let orig_ok = retained_kind != 2
@@ -1270,8 +1298,14 @@ impl RootDir {
     ) -> Result<(), FsError> {
         let mut pbuf = [0u8; 32];
         let proc_tmp = format_proc_fd(tmp_fd, &mut pbuf);
-        sys_linkat(AT_FDCWD, proc_tmp, ctx.priv_fd.raw(), b"s", AT_SYMLINK_FOLLOW)
-            .map_err(map_errno)?;
+        sys_linkat(
+            AT_FDCWD,
+            proc_tmp,
+            ctx.priv_fd.raw(),
+            b"s",
+            AT_SYMLINK_FOLLOW,
+        )
+        .map_err(map_errno)?;
         self.stat_fd_into(tmp_fd, st_a)?;
         self.stat_child_into(ctx.priv_fd.raw(), b"s", st_b)?;
         if !st_a.same_across_exchange(ctx.staged_id) || !st_b.same_across_exchange(ctx.staged_id) {
@@ -1282,7 +1316,13 @@ impl RootDir {
         }
         self.stat_child_into(ctx.parent_fd, ctx.basename, st_a)?;
         check_target_matches(st_a, ctx.expected)?;
-        match sys_renameat2(ctx.priv_fd.raw(), b"s", ctx.parent_fd, ctx.basename, RENAME_EXCHANGE) {
+        match sys_renameat2(
+            ctx.priv_fd.raw(),
+            b"s",
+            ctx.parent_fd,
+            ctx.basename,
+            RENAME_EXCHANGE,
+        ) {
             Ok(()) => Ok(()),
             Err(ENOENT) => Err(FsError::ChangedOnDisk),
             Err(EINVAL | ENOSYS | EOPNOTSUPP) => Err(FsError::ExchangeUnsupported),
@@ -1317,7 +1357,7 @@ impl RootDir {
             new_name,
             open_file_id,
         });
-        self.run_mut_worker(parent_rel, &out_rel[..new_len], -1, &mut kind)
+        self.run_mut_worker(parent_rel, crate::checked_prefix(out_rel, new_len), -1, &mut kind)
     }
 
     /// Hardened `Ctrl-N` new file/folder creation inside a per-root Landlock child worker.
@@ -1343,7 +1383,7 @@ impl RootDir {
             rel_tail,
             make_dir,
         });
-        let outcome = self.run_mut_worker(base_dir_rel, &out_rel[..created_len], -1, &mut kind)?;
+        let outcome = self.run_mut_worker(base_dir_rel, crate::checked_prefix(out_rel, created_len), -1, &mut kind)?;
         Ok((created_len, make_dir, outcome))
     }
 
@@ -1388,15 +1428,24 @@ impl RootDir {
         let Some((head, info_buf)) = scratch.split_at_mut_checked(6 * 4096) else {
             return Err(FsError::InvalidPath);
         };
-        let ([parent_buf, abs_buf, exp_trash_buf, canon_buf, tmp_buf1, tmp_buf2], _) =
-            head.as_chunks_mut::<4096>()
+        let (
+            [
+                parent_buf,
+                abs_buf,
+                exp_trash_buf,
+                canon_buf,
+                tmp_buf1,
+                tmp_buf2,
+            ],
+            _,
+        ) = head.as_chunks_mut::<4096>()
         else {
             return Err(FsError::InvalidPath);
         };
 
         let exp_trash_len =
             normalize_abs_no_dots(trash_dir, exp_trash_buf).ok_or(FsError::TrashUntrusted)?;
-        let exp_trash = &exp_trash_buf[..exp_trash_len];
+        let exp_trash = crate::checked_prefix(exp_trash_buf, exp_trash_len);
         let slash = last_slash_plus_one(exp_trash);
         if slash <= 1 || &exp_trash[slash..] != b"Trash" {
             return Err(FsError::TrashUntrusted);
@@ -1423,8 +1472,8 @@ impl RootDir {
                 CopyResolveErr::TooLarge => FsError::InvalidPath,
                 CopyResolveErr::Fs(f) => f,
             })?;
-        let parent_canon = &parent_buf[..parent_canon_len];
-        let abs_path = &abs_buf[..abs_len];
+        let parent_canon = crate::checked_prefix(parent_buf, parent_canon_len);
+        let abs_path = crate::checked_prefix(abs_buf, abs_len);
 
         // Bidirectional lexical overlap check BEFORE touching Trash filesystem at all.
         if paths_overlap(abs_path, exp_trash) {
@@ -1444,7 +1493,7 @@ impl RootDir {
             loop {
                 let (walked_fd, walked_end, missing_anchor_cnt) =
                     walk_dir_no_symlinks(exp_anchor, 2, self.mnt_id_flag)?;
-                let walked_path = &exp_anchor[..walked_end];
+                let walked_path = crate::checked_prefix(exp_anchor, walked_end);
                 let mut walked_st = FileId::zeroed();
                 let walked_canon_len = verify_live_expected_dir(
                     walked_fd.raw(),
@@ -1454,9 +1503,12 @@ impl RootDir {
                     tmp_buf1,
                     &mut walked_st,
                 )?;
-                let planned_len =
-                    append_clean_rel(&tmp_buf1[..walked_canon_len], &exp_trash[walked_end..], canon_buf)
-                        .ok_or(FsError::InvalidPath)?;
+                let planned_len = append_clean_rel(
+                    crate::checked_prefix(tmp_buf1, walked_canon_len),
+                    &exp_trash[walked_end..],
+                    canon_buf,
+                )
+                .ok_or(FsError::InvalidPath)?;
                 check_trash_overlap(
                     abs_path,
                     is_symlink,
@@ -1464,7 +1516,7 @@ impl RootDir {
                     parent_canon,
                     leaf,
                     exp_trash,
-                    &canon_buf[..planned_len],
+                    crate::checked_prefix(canon_buf, planned_len),
                     self.mnt_id_flag,
                     tmp_buf1,
                     tmp_buf2,
@@ -1480,7 +1532,7 @@ impl RootDir {
                         }
                     }
                     if let Some((blen, bpin)) = expected_base_pin {
-                        if !stat_no_symlinks_matches(&exp_anchor[..blen], self.mnt_id_flag, &bpin) {
+                        if !stat_no_symlinks_matches(crate::checked_prefix(exp_anchor, blen), self.mnt_id_flag, &bpin) {
                             return Err(FsError::TrashUnverified);
                         }
                     }
@@ -1519,7 +1571,7 @@ impl RootDir {
                                 parent_canon,
                                 leaf,
                                 exp_trash,
-                                &canon_buf[..tcanon_len],
+                                crate::checked_prefix(canon_buf, tcanon_len),
                                 self.mnt_id_flag,
                                 tmp_buf1,
                                 tmp_buf2,
@@ -1577,7 +1629,7 @@ impl RootDir {
                 pass = 1;
             }
         };
-        let trash_canon = &canon_buf[..canon_len];
+        let trash_canon = crate::checked_prefix(canon_buf, canon_len);
         let anchor_pin = &anchor_st.pin;
         let trash_ino = trash_st.inode();
 
@@ -1585,13 +1637,13 @@ impl RootDir {
         // dir directly through the pinned `O_PATH` descriptor BEFORE requiring `O_RDONLY`, after
         // verifying expected anchor + `anchor_fd/Trash` + literal Trash bindings!
         if (trash_st.mode & 0o7777) != 0o700 {
-            if !verify_trash_anchor_binding(
+            if !verify_trash_binding(
                 anchor_fd.raw(),
-                exp_anchor,
                 anchor_pin,
+                self.mnt_id_flag,
+                exp_anchor,
                 exp_trash,
                 &trash_ino,
-                self.mnt_id_flag,
             ) {
                 return Err(FsError::TrashUntrusted);
             }
@@ -1601,13 +1653,13 @@ impl RootDir {
                 &pin.parent_id,
                 &mut trash_st,
             )?;
-            if !verify_trash_anchor_binding(
+            if !verify_trash_binding(
                 anchor_fd.raw(),
-                exp_anchor,
                 anchor_pin,
+                self.mnt_id_flag,
+                exp_anchor,
                 exp_trash,
                 &trash_ino,
-                self.mnt_id_flag,
             ) {
                 return Err(FsError::TrashUntrusted);
             }
@@ -1616,7 +1668,12 @@ impl RootDir {
         // Reopen verified exact-`0o0700` `trash_path_fd` `O_RDONLY | O_DIRECTORY | O_CLOEXEC`.
         let trash_fd = OwnedFd::new(reopen_directory(trash_path_fd.raw()).map_err(map_errno)?);
         let mut trash_ro_st = FileId::zeroed();
-        check_owned_dir_mount(trash_fd.raw(), self.mnt_id_flag, &pin.parent_id, &mut trash_ro_st)?;
+        check_owned_dir_mount(
+            trash_fd.raw(),
+            self.mnt_id_flag,
+            &pin.parent_id,
+            &mut trash_ro_st,
+        )?;
         if !trash_ro_st.matches_inode(&trash_ino) || (trash_ro_st.mode & 0o7777) != 0o700 {
             return Err(FsError::TrashUntrusted);
         }
@@ -1648,13 +1705,13 @@ impl RootDir {
 
         // While `anchor_fd`, `trash_path_fd`, and `trash_fd` stay OPEN, verify live
         // expected anchor + `anchor_fd/Trash` + expected Trash path STILL bind identically!
-        if !verify_trash_anchor_binding(
+        if !verify_trash_binding(
             anchor_fd.raw(),
-            exp_anchor,
             anchor_pin,
+            self.mnt_id_flag,
+            exp_anchor,
             exp_trash,
             &trash_ino,
-            self.mnt_id_flag,
         ) {
             return Err(FsError::TrashUnverified);
         }
@@ -1699,7 +1756,7 @@ impl RootDir {
 
         let mut root_st = FileId::zeroed();
         let blen = self.resolve_live_root_abs(bound_buf, &mut root_st)?;
-        let bound_abs = &bound_buf[..blen];
+        let bound_abs = crate::checked_prefix(bound_buf, blen);
         if has_unsafe_path_chars(bound_abs) {
             return Err(FsError::UnsafePath);
         }
@@ -1720,7 +1777,11 @@ impl RootDir {
                     resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
                 };
                 let raw = sys_openat2(self.fd.raw(), rel, &how).map_err(|e| {
-                    if e == EXDEV { FsError::OutsideRoot } else { map_errno(e) }
+                    if e == EXDEV {
+                        FsError::OutsideRoot
+                    } else {
+                        map_errno(e)
+                    }
                 })?;
                 _target_fd = OwnedFd::new(raw);
                 let mut tst = FileId::zeroed();
@@ -1730,7 +1791,7 @@ impl RootDir {
                     return Err(FsError::NotRegularFile);
                 }
                 let tlen = readlink_proc_fd(_target_fd.raw(), target_buf)?;
-                let tabs = &target_buf[..tlen];
+                let tabs = crate::checked_prefix(target_buf, tlen);
                 if is_desktop_entry(tabs) {
                     return Err(FsError::DesktopBlocked);
                 }
@@ -1757,23 +1818,26 @@ impl RootDir {
             target_id: &target_pin,
             mnt_id_flag: self.mnt_id_flag,
         };
-        let (prog, extra): (&[u8], &[u8]) = match opener {
-            ExternalOpener::AudioMpv => (b"omarchy-launch-tui", MPV_ARGS),
-            ExternalOpener::VideoOmacut => (b"omacut", b""),
-            ExternalOpener::XdgOpen => (b"xdg-open", b""),
+        let launch = |actual| {
+            let (prog, extra): (&[u8], &[u8]) = match actual {
+                ExternalOpener::AudioMpv => (b"omarchy-launch-tui", MPV_ARGS),
+                ExternalOpener::VideoOmacut => (b"omacut", b""),
+                ExternalOpener::XdgOpen => (b"xdg-open", b""),
+            };
+            spawn_external_detached(prog, extra, &target)
         };
         let mut actual = opener;
-        let mut res = spawn_external_detached(prog, extra, &target);
-        if res == Err(SpawnErr::OpenerMissing) && opener != ExternalOpener::XdgOpen {
-            actual = ExternalOpener::XdgOpen;
-            res = spawn_external_detached(b"xdg-open", b"", &target);
-        }
-        match res {
-            Ok(()) => Ok(actual),
-            Err(SpawnErr::OpenerMissing) => Err(FsError::NotFound),
-            Err(SpawnErr::Stale) => Err(FsError::ChangedOnDisk),
-            Err(SpawnErr::MaskRestoreFailed) => Err(FsError::FatalSigMask),
-            Err(SpawnErr::Errno(e)) => Err(map_errno(e)),
+        loop {
+            match launch(actual) {
+                Err(SpawnErr::OpenerMissing) if actual != ExternalOpener::XdgOpen => {
+                    actual = ExternalOpener::XdgOpen;
+                }
+                Ok(()) => return Ok(actual),
+                Err(SpawnErr::OpenerMissing) => return Err(FsError::NotFound),
+                Err(SpawnErr::Stale) => return Err(FsError::ChangedOnDisk),
+                Err(SpawnErr::MaskRestoreFailed) => return Err(FsError::FatalSigMask),
+                Err(SpawnErr::Errno(e)) => return Err(map_errno(e)),
+            }
         }
     }
 
@@ -1848,7 +1912,7 @@ impl RootDir {
         // parent-side post-move binding failure still reports `"delete unverified (check Trash: <slot>)"`.
         if let Some((buf, len_out)) = detail_out {
             let dlen = (reply.detail_len as usize).min(reply.detail.len());
-            *len_out = sanitize_detail_bytes(&reply.detail[..dlen], buf);
+            *len_out = sanitize_detail_bytes(crate::checked_prefix(&reply.detail, dlen), buf);
         }
         if reply.ok != 1 {
             return Err(FsError::from_u8(reply.err).unwrap_or(unverified_err));
@@ -2080,7 +2144,9 @@ impl RootDir {
                 self.mnt_id_flag,
                 &a.pin.item_id,
             )
-            && self.verify_parent_contained(parent_rel, &a.pin.parent_id).is_ok()
+            && self
+                .verify_parent_contained(parent_rel, &a.pin.parent_id)
+                .is_ok()
             && self.verify_target_under_root(target_rel, 0, &a.pin.item_id);
         if verified {
             Ok(flags)
@@ -2105,7 +2171,11 @@ impl RootDir {
             dir_ino: *a.expected_dir,
             dir_sync_warn: false,
         };
-        let base_prefix = if base_dir_rel == b"." { 0 } else { base_dir_rel.len() + 1 };
+        let base_prefix = if base_dir_rel == b"." {
+            0
+        } else {
+            base_dir_rel.len() + 1
+        };
         let mut seg_start = 0usize;
         let mut created_any = false;
 
@@ -2120,15 +2190,33 @@ impl RootDir {
                 Err(FsError::NotFound) => {
                     let fd = self
                         .create_dir_direct(&mut ctx, part, false, &mut step_ino)
-                        .map_err(|e| if created_any { FsError::CreateUnverified } else { e })?;
+                        .map_err(|e| {
+                            if created_any {
+                                FsError::CreateUnverified
+                            } else {
+                                e
+                            }
+                        })?;
                     created_any = true;
                     fd
                 }
-                Err(e) => return Err(if created_any { FsError::CreateUnverified } else { e }),
+                Err(e) => {
+                    return Err(if created_any {
+                        FsError::CreateUnverified
+                    } else {
+                        e
+                    });
+                }
             };
             let next_rel = &target_rel[..base_prefix + i];
             self.verify_parent_contained(next_rel, &step_ino)
-                .map_err(|e| if created_any { FsError::CreateUnverified } else { e })?;
+                .map_err(|e| {
+                    if created_any {
+                        FsError::CreateUnverified
+                    } else {
+                        e
+                    }
+                })?;
             ctx.dir_fd = next_fd.raw();
             ctx.dir_rel = next_rel;
             ctx.dir_ino = step_ino;
@@ -2138,11 +2226,23 @@ impl RootDir {
 
         let leaf = &a.rel_tail[seg_start..];
         self.verify_parent_contained(ctx.dir_rel, &ctx.dir_ino)
-            .map_err(|e| if created_any { FsError::CreateUnverified } else { e })?;
+            .map_err(|e| {
+                if created_any {
+                    FsError::CreateUnverified
+                } else {
+                    e
+                }
+            })?;
         let mut want_ino = ctx.dir_ino;
         let leaf_fd = if a.make_dir {
             self.create_dir_direct(&mut ctx, leaf, true, &mut want_ino)
-                .map_err(|e| if created_any { FsError::CreateUnverified } else { e })?
+                .map_err(|e| {
+                    if created_any {
+                        FsError::CreateUnverified
+                    } else {
+                        e
+                    }
+                })?
         } else {
             let fd = OwnedFd::new(
                 openat2_contained(
@@ -2215,7 +2315,13 @@ impl RootDir {
                 let info_ino = info_st.inode();
                 let mut pbuf = [0u8; 32];
                 let proc_tmp = format_proc_fd(fd.raw(), &mut pbuf);
-                match sys_linkat(AT_FDCWD, proc_tmp, ctx.info_fd, info_name, AT_SYMLINK_FOLLOW) {
+                match sys_linkat(
+                    AT_FDCWD,
+                    proc_tmp,
+                    ctx.info_fd,
+                    info_name,
+                    AT_SYMLINK_FOLLOW,
+                ) {
                     Ok(()) => *published = true,
                     Err(EEXIST) => return Ok(None), // Anonymous O_TMPFILE drops cleanly; ZERO unlinkat!
                     Err(e) => return Err(map_errno(e)),
@@ -2278,12 +2384,15 @@ impl RootDir {
 
         // Publish & durably fsync `.trashinfo` + `Trash/info` BEFORE moving payload; keep
         // `info_file_fd` open across the move and NEVER unlink in shared `Trash/info`!
-        let Some((info_file_fd, info_ino)) = self.publish_trashinfo(ctx, info_name, published)? else {
+        let Some((info_file_fd, info_ino)) = self.publish_trashinfo(ctx, info_name, published)?
+        else {
             return Ok(None);
         };
 
         // Re-verify source parent containment and source inode right before direct move.
-        if self.verify_parent_contained(ctx.parent_rel, &ctx.pin.parent_id).is_err()
+        if self
+            .verify_parent_contained(ctx.parent_rel, &ctx.pin.parent_id)
+            .is_err()
             || !open_path_matches_inode(
                 ctx.pin.parent_fd.raw(),
                 ctx.leaf,
@@ -2315,10 +2424,21 @@ impl RootDir {
                     .iter()
                     .all(|&(d, n, id)| open_path_matches_inode(d, n, self.mnt_id_flag, id))
                     && self.fd_matches_inode(ctx.trash_fd, &ctx.trash_ino)
-                    && self.verify_parent_contained(ctx.parent_rel, &ctx.pin.parent_id).is_ok()
-                    && stat_no_symlinks_matches(ctx.parent_canon, self.mnt_id_flag, &ctx.parent_pin);
+                    && self
+                        .verify_parent_contained(ctx.parent_rel, &ctx.pin.parent_id)
+                        .is_ok()
+                    && stat_no_symlinks_matches(
+                        ctx.parent_canon,
+                        self.mnt_id_flag,
+                        &ctx.parent_pin,
+                    );
                 let mut dir_sync_warn = false;
-                for fd in [ctx.pin.parent_fd.raw(), ctx.files_fd, ctx.info_fd, ctx.trash_fd] {
+                for fd in [
+                    ctx.pin.parent_fd.raw(),
+                    ctx.files_fd,
+                    ctx.info_fd,
+                    ctx.trash_fd,
+                ] {
                     dir_sync_warn |= sys_fsync(fd).is_err();
                 }
                 drop(info_file_fd);
@@ -2368,8 +2488,15 @@ impl RootDir {
         let trash_pin = a.trash_ino;
         let mut open_subdir = |name: &[u8], ino: &mut InodeId| {
             open_private_subdir_at(
-                a.trash_fd, a.exp_trash, &trash_pin, name, self.mnt_id_flag,
-                &a.pin.parent_id, a.tmp_buf, a.abs_buf, ino,
+                a.trash_fd,
+                a.exp_trash,
+                &trash_pin,
+                name,
+                self.mnt_id_flag,
+                &a.pin.parent_id,
+                a.tmp_buf,
+                a.abs_buf,
+                ino,
             )
         };
         let files_fd = open_subdir(b"files", &mut files_ino)?;
@@ -2391,7 +2518,7 @@ impl RootDir {
                 CopyResolveErr::TooLarge => FsError::InvalidPath,
                 CopyResolveErr::Fs(f) => f,
             })?;
-        let abs_path = &a.abs_buf[..abs_len];
+        let abs_path = crate::checked_prefix(a.abs_buf, abs_len);
         if paths_overlap(abs_path, a.exp_trash) || paths_overlap(abs_path, a.trash_canon) {
             return Err(FsError::TrashInside);
         }
@@ -2401,7 +2528,7 @@ impl RootDir {
 
         let mut ctx = TrashCtx {
             parent_rel,
-            parent_canon: &a.parent_buf[..parent_canon_len],
+            parent_canon: crate::checked_prefix(a.parent_buf, parent_canon_len),
             parent_pin,
             pin: a.pin,
             trash_fd: a.trash_fd,
@@ -2411,7 +2538,7 @@ impl RootDir {
             info_fd: info_fd.raw(),
             info_ino,
             leaf: a.leaf,
-            info_bytes: &a.info_buf[..info_len],
+            info_bytes: crate::checked_prefix(a.info_buf, info_len),
         };
 
         let base = trash_base_name(a.leaf);
@@ -2432,12 +2559,16 @@ impl RootDir {
                 (i, base_len + c.pos())
             };
             let mut published = false;
-            let slot_res =
-                self.try_trash_slot(&mut ctx, &name_buf[..ilen], &name_buf[..flen], &mut published);
+            let slot_res = self.try_trash_slot(
+                &mut ctx,
+                crate::checked_prefix(name_buf, ilen),
+                crate::checked_prefix(name_buf, flen),
+                &mut published,
+            );
             if published {
                 // Record the sanitized slot as soon as `.trashinfo` is
                 // visible, on BOTH success (for parent final-binding check) AND post-pub errors!
-                let dlen = sanitize_detail_bytes(&name_buf[..ilen], &mut r.detail);
+                let dlen = sanitize_detail_bytes(crate::checked_prefix(name_buf, ilen), &mut r.detail);
                 r.detail_len = dlen as u8;
             }
             match slot_res {
@@ -2493,7 +2624,7 @@ fn resolve_live_fd_abs(
     if len > MAX_PATH_BYTES {
         return Err(FsError::InvalidPath);
     }
-    if !stat_no_symlinks_matches(&out[..len], mnt_id_flag, &st_out.pin) {
+    if !stat_no_symlinks_matches(crate::checked_prefix(out, len), mnt_id_flag, &st_out.pin) {
         return Err(FsError::ParentMoved);
     }
     Ok(len)
@@ -2654,7 +2785,7 @@ fn verify_live_expected_dir(
         return Err(FsError::TrashUntrusted);
     }
     let len = readlink_proc_fd(fd, canon_out)?;
-    if !stat_no_symlinks_matches(&canon_out[..len], mnt_id_flag, pin) {
+    if !stat_no_symlinks_matches(crate::checked_prefix(canon_out, len), mnt_id_flag, pin) {
         return Err(FsError::TrashUntrusted);
     }
     Ok(len)
@@ -2804,13 +2935,13 @@ fn resolve_dangling_target_no_symlinks(
                     let pin = st.inode();
                     if plen == 0
                         || plen > cap
-                        || !stat_no_symlinks_matches(&out[..plen], mnt_id_flag, &pin)
+                        || !stat_no_symlinks_matches(crate::checked_prefix(out, plen), mnt_id_flag, &pin)
                     {
                         return None;
                     }
                     prefix_len = plen;
                     prefix_pin = pin;
-                    pos = if &out[..plen] == b"/" { 0 } else { plen };
+                    pos = if crate::checked_prefix(out, plen) == b"/" { 0 } else { plen };
                     missing = true;
                 }
                 Err(_) => return None, // ELOOP (symlink before `..` or suffix!), ENOTDIR, EACCES
@@ -2829,7 +2960,7 @@ fn resolve_dangling_target_no_symlinks(
         return None;
     }
     // Re-validate the live pinned prefix right before declaring a resolved dangling target.
-    if !stat_no_symlinks_matches(&out[..prefix_len], mnt_id_flag, &prefix_pin) {
+    if !stat_no_symlinks_matches(crate::checked_prefix(out, prefix_len), mnt_id_flag, &prefix_pin) {
         return None;
     }
     let _ = &owned_cur;
@@ -2856,11 +2987,11 @@ fn symlink_overlaps_trash(
     if raw_len == 0 || raw_len >= buf1.len() {
         return SymlinkOverlap::Unresolved;
     }
-    let raw_target = &buf1[..raw_len];
+    let raw_target = crate::checked_prefix(buf1, raw_len);
     let Some(lex_len) = resolve_lexical_target(parent_canon, raw_target, buf2) else {
         return SymlinkOverlap::Unresolved;
     };
-    if paths_overlap(&buf2[..lex_len], trash_dir) || paths_overlap(&buf2[..lex_len], trash_canon) {
+    if paths_overlap(crate::checked_prefix(buf2, lex_len), trash_dir) || paths_overlap(crate::checked_prefix(buf2, lex_len), trash_canon) {
         return SymlinkOverlap::Overlaps;
     }
 
@@ -2869,8 +3000,8 @@ fn symlink_overlaps_trash(
             let fd = OwnedFd::new(raw);
             match readlink_proc_fd(fd.raw(), buf2) {
                 Ok(n) => {
-                    if paths_overlap(&buf2[..n], trash_dir)
-                        || paths_overlap(&buf2[..n], trash_canon)
+                    if paths_overlap(crate::checked_prefix(buf2, n), trash_dir)
+                        || paths_overlap(crate::checked_prefix(buf2, n), trash_canon)
                     {
                         SymlinkOverlap::Overlaps
                     } else {
@@ -2888,7 +3019,7 @@ fn symlink_overlaps_trash(
             else {
                 return SymlinkOverlap::Unresolved;
             };
-            if paths_overlap(&buf2[..dlen], trash_dir) || paths_overlap(&buf2[..dlen], trash_canon)
+            if paths_overlap(crate::checked_prefix(buf2, dlen), trash_dir) || paths_overlap(crate::checked_prefix(buf2, dlen), trash_canon)
             {
                 SymlinkOverlap::Overlaps
             } else {
@@ -2902,7 +3033,12 @@ fn symlink_overlaps_trash(
 #[inline(never)]
 fn reopen_directory(fd: i32) -> Result<i32, i32> {
     let mut path = [0u8; 32];
-    sys_openat(AT_FDCWD, format_proc_fd(fd, &mut path), O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)
+    sys_openat(
+        AT_FDCWD,
+        format_proc_fd(fd, &mut path),
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+        0,
+    )
 }
 
 /// Durably `fsync`s a directory FD (whether `O_RDONLY` or `O_PATH`, reopening `/proc/self/fd`
@@ -2961,7 +3097,7 @@ fn exec_bootstrap_trash(
         if child_end > exp_trash.len() || &exp_trash[parent_end + 1..child_end] != comp {
             return Err(FsError::TrashUnverified);
         }
-        if !prev_st.matches_path(&exp_trash[..parent_end], mnt_id_flag) {
+        if !prev_st.matches_path(crate::checked_prefix(exp_trash, parent_end), mnt_id_flag) {
             return Err(FsError::TrashUntrusted);
         }
         let created = match sys_mkdirat(cur_fd, comp, 0o700) {
@@ -2970,23 +3106,32 @@ fn exec_bootstrap_trash(
             Err(e) => return Err(map_errno(e)),
         };
         let next_fd = OwnedFd::new(
-            openat2_contained(cur_fd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
-                .map_err(map_errno)?,
+            openat2_contained(
+                cur_fd,
+                comp,
+                O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                0,
+            )
+            .map_err(map_errno)?,
         );
         let mut st = FileId::zeroed();
         check_owned_dir_mount(next_fd.raw(), mnt_id_flag, src_parent, &mut st)?;
         if !is_trusted_trash_ancestor(st.uid, sys_geteuid(), st.mode)
-            || !st.matches_path(&exp_trash[..child_end], mnt_id_flag)
+            || !st.matches_path(crate::checked_prefix(exp_trash, child_end), mnt_id_flag)
         {
             return Err(FsError::TrashUntrusted);
         }
         // If a default POSIX ACL, setgid inheritance (`2700`), or existing
         // dir left mode != exact `0o0700` (including `000`), repair via pinned `O_PATH` descriptor!
         if (created || is_last) && (st.mode & 0o7777) != 0o700 {
-            if !prev_st.matches_path(&exp_trash[..parent_end], mnt_id_flag)
-                || !open_path_matches_inode(cur_fd, comp, mnt_id_flag, &st.pin)
-                || !st.matches_path(&exp_trash[..child_end], mnt_id_flag)
-            {
+            if !verify_trash_binding(
+                cur_fd,
+                &prev_st.pin,
+                mnt_id_flag,
+                crate::checked_prefix(exp_trash, parent_end),
+                crate::checked_prefix(exp_trash, child_end),
+                &st.pin,
+            ) {
                 return Err(FsError::TrashUntrusted);
             }
             verify_and_tighten_private_opath(next_fd.raw(), mnt_id_flag, src_parent, &mut st)?;
@@ -3012,18 +3157,22 @@ fn exec_bootstrap_trash(
     }
 }
 
+/// Callers construct or validate `exp_child` as `exp_parent`, a slash and one component.
 #[inline(never)]
-fn verify_trash_anchor_binding(
-    anchor_fd: i32,
-    exp_anchor: &[u8],
-    anchor_pin: &PinIdentity,
-    exp_trash: &[u8],
-    trash_ino: &InodeId,
+fn verify_trash_binding(
+    parent_fd: i32,
+    parent_pin: &PinIdentity,
     mnt_id_flag: u32,
+    exp_parent: &[u8],
+    exp_child: &[u8],
+    child_pin: &PinIdentity,
 ) -> bool {
-    stat_no_symlinks_matches(exp_anchor, mnt_id_flag, anchor_pin)
-        && open_path_matches_inode(anchor_fd, b"Trash", mnt_id_flag, trash_ino)
-        && stat_no_symlinks_matches(exp_trash, mnt_id_flag, trash_ino)
+    let Some(name) = exp_child.get(exp_parent.len() + 1..) else {
+        return false;
+    };
+    stat_no_symlinks_matches(exp_parent, mnt_id_flag, parent_pin)
+        && open_path_matches_inode(parent_fd, name, mnt_id_flag, child_pin)
+        && stat_no_symlinks_matches(exp_child, mnt_id_flag, child_pin)
 }
 
 /// Verifies ownership/mount on a pinned `O_PATH` directory descriptor and repairs its mode to
@@ -3061,20 +3210,9 @@ fn open_private_subdir_at(
     out_ino: &mut InodeId,
 ) -> Result<OwnedFd, FsError> {
     let child_len = join_abs(exp_parent, name, child_path_buf).ok_or(FsError::InvalidPath)?;
-    let exp_child = &child_path_buf[..child_len];
+    let exp_child = crate::checked_prefix(child_path_buf, child_len);
     // Verify live literal binding of `parent_fd` IMMEDIATELY before EACH `mkdirat`.
-    let mut parent_st = FileId::zeroed();
-    let _ = verify_live_expected_dir(
-        parent_fd,
-        exp_parent,
-        mnt_id_flag,
-        src_parent,
-        canon_scratch,
-        &mut parent_st,
-    )?;
-    if parent_st.pin != *parent_pin || (parent_st.mode & 0o7777) != 0o700 {
-        return Err(FsError::TrashUntrusted);
-    }
+    private_binding(parent_fd, exp_parent, mnt_id_flag, src_parent, canon_scratch, parent_pin)?;
 
     let created = match sys_mkdirat(parent_fd, name, 0o700) {
         Ok(()) => true,
@@ -3082,8 +3220,13 @@ fn open_private_subdir_at(
         Err(e) => return Err(map_errno(e)),
     };
     let pfd = OwnedFd::new(
-        openat2_contained(parent_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0)
-            .map_err(map_errno)?,
+        openat2_contained(
+            parent_fd,
+            name,
+            O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            0,
+        )
+        .map_err(map_errno)?,
     );
     let mut st = FileId::zeroed();
     check_owned_dir_mount(pfd.raw(), mnt_id_flag, src_parent, &mut st)?;
@@ -3094,27 +3237,21 @@ fn open_private_subdir_at(
     // Repair `000`/non-`0o0700` mode via pinned `O_PATH` descriptor
     // BEFORE opening `O_RDONLY`, after verifying BOTH parent and child literal bindings!
     if (st.mode & 0o7777) != 0o700 {
-        if !stat_no_symlinks_matches(exp_parent, mnt_id_flag, parent_pin)
-            || !open_path_matches_inode(parent_fd, name, mnt_id_flag, &ino)
-            || !st.matches_path(exp_child, mnt_id_flag)
-        {
+        if !verify_trash_binding(
+            parent_fd,
+            parent_pin,
+            mnt_id_flag,
+            exp_parent,
+            exp_child,
+            &ino,
+        ) {
             return Err(FsError::TrashUntrusted);
         }
         verify_and_tighten_private_opath(pfd.raw(), mnt_id_flag, src_parent, &mut st)?;
     }
     let fd = OwnedFd::new(reopen_directory(pfd.raw()).map_err(map_errno)?);
-    let mut st2 = FileId::zeroed();
-    let _ = verify_live_expected_dir(
-        fd.raw(),
-        exp_child,
-        mnt_id_flag,
-        src_parent,
-        canon_scratch,
-        &mut st2,
-    )?;
-    if !st2.matches_inode(&ino)
-        || (st2.mode & 0o7777) != 0o700
-        || !open_path_matches_inode(parent_fd, name, mnt_id_flag, &ino)
+    private_binding(fd.raw(), exp_child, mnt_id_flag, src_parent, canon_scratch, &ino)?;
+    if !open_path_matches_inode(parent_fd, name, mnt_id_flag, &ino)
         || !stat_no_symlinks_matches(exp_parent, mnt_id_flag, parent_pin)
     {
         return Err(FsError::TrashUntrusted);
@@ -3124,6 +3261,16 @@ fn open_private_subdir_at(
     sys_fsync(fd.raw()).map_err(map_errno)?;
     *out_ino = ino;
     Ok(fd)
+}
+
+#[inline(never)]
+fn private_binding(fd: i32, path: &[u8], flag: u32, src: &InodeId, scratch: &mut [u8], expected: &PinIdentity) -> Result<(), FsError> {
+    let mut st = FileId::zeroed();
+    verify_live_expected_dir(fd, path, flag, src, scratch, &mut st)?;
+    if st.pin != *expected || (st.mode & 0o7777) != 0o700 {
+        return Err(FsError::TrashUntrusted);
+    }
+    Ok(())
 }
 
 struct CreateCtx<'a> {
@@ -3218,7 +3365,13 @@ fn open_opath_stat(
     mnt: &mut u32,
 ) -> Result<OwnedFd, FsError> {
     let how = OpenHow {
-        flags: O_PATH | O_CLOEXEC | if (flags & OPATH_DIR) != 0 { O_DIRECTORY } else { 0 },
+        flags: O_PATH
+            | O_CLOEXEC
+            | if (flags & OPATH_DIR) != 0 {
+                O_DIRECTORY
+            } else {
+                0
+            },
         mode: 0,
         resolve: u64::from(flags & (OPATH_NO_SYM | OPATH_BENEATH)),
     };
@@ -3276,7 +3429,11 @@ pub fn open_target(
                 )?;
                 dirfd = pfd.raw();
                 name = leaf;
-                lflags = if no_sym != 0 { OPATH_NO_SYM | OPATH_BENEATH } else { 0 };
+                lflags = if no_sym != 0 {
+                    OPATH_NO_SYM | OPATH_BENEATH
+                } else {
+                    0
+                };
             }
             let lfd = open_opath_stat(dirfd, name, lflags, &mut leaf_st, &mut lmnt)?;
             let ft = leaf_st.mode & S_IFMT;
@@ -3305,7 +3462,11 @@ pub fn open_target(
                 let Some((prefix, num)) = split_colon_pos(cur) else {
                     return Err(FsError::NotFound);
                 };
-                *pos_out = if step == 0 { (num, 1) } else { (num, pos_out.0) };
+                *pos_out = if step == 0 {
+                    (num, 1)
+                } else {
+                    (num, pos_out.0)
+                };
                 cur = prefix;
                 step += 1;
             }
@@ -3313,8 +3474,11 @@ pub fn open_target(
         }
     };
     let is_dir = (leaf_st.mode & S_IFMT) == S_IFDIR;
-    let (root_fd, root_st, flag, _held_pin) =
-        if is_dir { (lfd, &leaf_st, lmnt, pfd) } else { (pfd, &parent_st, pmnt, lfd) };
+    let (root_fd, root_st, flag, _held_pin) = if is_dir {
+        (lfd, &leaf_st, lmnt, pfd)
+    } else {
+        (pfd, &parent_st, pmnt, lfd)
+    };
     let root = RootDir::from_pinned_dir(root_fd, root_st, flag)?;
     // Prevent LLVM jump-threading from duplicating `from_pinned_dir` across both arms.
     let (canon_len, file_fd, file_off, file_total) = if core::hint::black_box(is_dir) {
@@ -3546,7 +3710,7 @@ fn xattr_split_and_list<'a>(
     }
     let (list_buf, val_buf) = scratch.split_at_mut(half);
     let list_len = read_xattr_list(fd, list_buf)?;
-    Ok((&list_buf[..list_len], val_buf))
+    Ok((crate::checked_prefix(list_buf, list_len), val_buf))
 }
 
 /// Copies all non-capability xattrs/ACLs from `src_fd` to `dst_fd`, packs an exact
@@ -3567,17 +3731,17 @@ fn copy_and_snapshot_xattrs(
         if is_stripped_xattr(name) {
             continue;
         }
-        if xattr_snap_find(&snap[..slen], name).is_some() {
+        if xattr_snap_find(crate::checked_prefix(snap, slen), name).is_some() {
             return Err(FsError::XattrError);
         }
         let vlen = get_xattr_checked(src_fd, name, val_buf)?;
-        if !xattr_snap_append(snap, &mut slen, name, &val_buf[..vlen]) {
+        if !xattr_snap_append(snap, &mut slen, name, crate::checked_prefix(val_buf, vlen)) {
             return Err(FsError::XattrError);
         }
-        sys_fsetxattr(dst_fd, name, &val_buf[..vlen], 0).map_err(map_xattr_errno)?;
+        sys_fsetxattr(dst_fd, name, crate::checked_prefix(val_buf, vlen), 0).map_err(map_xattr_errno)?;
         scnt += 1;
     }
-    verify_fd_matches_xattr_snap(dst_fd, &snap[..slen], scnt, true, scratch)?;
+    verify_fd_matches_xattr_snap(dst_fd, crate::checked_prefix(snap, slen), scnt, true, scratch)?;
     Ok((slen, scnt))
 }
 
@@ -3617,7 +3781,7 @@ fn verify_fd_matches_xattr_snap(
     pos = 0;
     while let Some((s_name, s_val)) = xattr_snap_next(snap, &mut pos) {
         let vlen = sys_fgetxattr(fd, s_name, val_buf).map_err(map_xattr_errno)?;
-        if vlen != s_val.len() || &val_buf[..vlen] != s_val {
+        if vlen != s_val.len() || crate::checked_prefix(val_buf, vlen) != s_val {
             return Err(FsError::XattrError);
         }
         checked += 1;

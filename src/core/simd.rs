@@ -3,6 +3,9 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::*;
+
 #[inline(always)]
 pub const fn ascii_lower(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' { b + 32 } else { b }
@@ -10,43 +13,90 @@ pub const fn ascii_lower(b: u8) -> u8 {
 
 /// Fast-skip safe printable ASCII (`0x20..=0x7E`), returning the index of the
 /// first byte `< 0x20` or `>= 0x7F`, or `buf.len()` if all bytes are safe ASCII.
-#[inline(never)]
 pub fn find_unsafe_byte_sse2(buf: &[u8]) -> usize {
+    ascii_prefix(buf, 0x20, 0x7e)
+}
+
+/// Bias first..=last to start at -128. Packing four copies lets SSE2 broadcast in one shuffle.
+#[inline(always)]
+pub(crate) fn ascii_prefix(buf: &[u8], first: u8, last: u8) -> usize {
+    let bias = 0x80 - first;
+    let word = |b| i32::from_ne_bytes([b; 4]);
+    scan_ascii(buf, word(bias), word(last + bias))
+}
+
+#[inline(never)]
+fn scan_ascii(buf: &[u8], bias: i32, limit: i32) -> usize {
     let len = buf.len();
     let mut idx = 0usize;
-
     #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::{
-            __m128i, _mm_add_epi8, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
-            _mm_set1_epi8,
+    while idx + 16 <= len {
+        // SAFETY: the complete unaligned load lies inside buf.
+        let mask = unsafe {
+            let v = _mm_loadu_si128(buf.as_ptr().add(idx).cast());
+            let shifted = _mm_add_epi8(v, _mm_set1_epi32(bias));
+            _mm_movemask_epi8(_mm_cmpgt_epi8(shifted, _mm_set1_epi32(limit))) as u32
         };
-        // Adding 0x60 maps [0x20..=0x7E] -> [0x80..=0xDE] (-128..=-34 signed).
-        // Every unsafe byte (< 0x20 or >= 0x7F) maps to [-33..=+127], strictly > -34 (0xDE).
-        unsafe {
-            let bias = _mm_set1_epi8(0x60u8 as i8);
-            let limit = _mm_set1_epi8(0xDEu8 as i8);
-            while idx + 16 <= len {
-                let v = _mm_loadu_si128(buf.as_ptr().add(idx) as *const __m128i);
-                let shifted = _mm_add_epi8(v, bias);
-                let cmp = _mm_cmpgt_epi8(shifted, limit);
-                let mask = _mm_movemask_epi8(cmp) as u32;
-                if mask != 0 {
-                    return idx + mask.trailing_zeros() as usize;
-                }
-                idx += 16;
-            }
+        if mask != 0 {
+            return idx + mask.trailing_zeros() as usize;
         }
+        idx += 16;
     }
-
     while idx < len {
-        let b = buf[idx];
-        if b < 0x20 || b >= 0x7F {
+        if buf[idx].wrapping_add(bias as u8) as i8 > limit as i8 {
             return idx;
         }
         idx += 1;
     }
     len
+}
+
+/// Safety: p must point to 16 readable bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn eq16(p: *const u8, b: u8) -> __m128i {
+    unsafe { _mm_cmpeq_epi8(_mm_loadu_si128(p.cast()), _mm_set1_epi8(b as i8)) }
+}
+
+/// Skip whole ASCII blocks backwards, leaving any block with LF or a high byte
+/// in the returned prefix for scalar column counting.
+#[inline(always)]
+pub(crate) fn skip_ascii_line_suffix(mut buf: &[u8]) -> &[u8] {
+    while let Some((prefix, block)) = buf.split_last_chunk::<16>() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the block contains exactly 16 readable bytes.
+        let stop = unsafe {
+            let v = _mm_loadu_si128(block.as_ptr().cast());
+            let lf = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\n' as i8));
+            _mm_movemask_epi8(_mm_or_si128(v, lf)) != 0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let stop = block.iter().any(|&b| b == b'\n' || !b.is_ascii());
+        if stop {
+            break;
+        }
+        buf = prefix;
+    }
+    buf
+}
+
+/// Nonzero masks indicate CRLF and bare LF. Return the last predecessor for the scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn line_ending_masks(raw: &[u8]) -> (i32, i32, usize) {
+    let (mut paired, mut bare, mut i) = (0, 0, 0);
+    // SAFETY: both loads fit. Each LF lane sees its preceding byte.
+    unsafe {
+        while i + 17 <= raw.len() {
+            let p = raw.as_ptr().add(i);
+            let lf = _mm_movemask_epi8(eq16(p.add(1), b'\n'));
+            let cr = _mm_movemask_epi8(eq16(p, b'\r'));
+            paired |= lf & cr;
+            bare |= lf & !cr;
+            i += 16;
+        }
+    }
+    (paired, bare, i)
 }
 
 /// SSE2-accelerated case-insensitive ASCII substring search.
@@ -63,6 +113,7 @@ pub fn contains_ascii_ci_sse2(haystack: &[u8], needle_lower: &[u8]) -> bool {
 
     let first = needle_lower[0];
     let is_alpha = first >= b'a' && first <= b'z';
+    let mask = if is_alpha { 0x20 } else { 0 };
     let last_start = hlen - nlen;
     let mut i = 0usize;
 
@@ -74,7 +125,7 @@ pub fn contains_ascii_ci_sse2(haystack: &[u8], needle_lower: &[u8]) -> bool {
         };
         unsafe {
             let fv = _mm_set1_epi8(first as i8);
-            let or_mask = _mm_set1_epi8(if is_alpha { 0x20 } else { 0x00 });
+            let or_mask = _mm_set1_epi8(mask as i8);
             while i + 16 <= hlen && i <= last_start {
                 let v = _mm_loadu_si128(haystack.as_ptr().add(i) as *const __m128i);
                 let norm = _mm_or_si128(v, or_mask);
@@ -87,7 +138,7 @@ pub fn contains_ascii_ci_sse2(haystack: &[u8], needle_lower: &[u8]) -> bool {
                     if pos > last_start {
                         break;
                     }
-                    if eq_ascii_ci_tail(haystack, pos, needle_lower) {
+                    if nlen == 1 || eq_ascii_ci_tail(haystack, pos, needle_lower) {
                         return true;
                     }
                 }
@@ -97,7 +148,9 @@ pub fn contains_ascii_ci_sse2(haystack: &[u8], needle_lower: &[u8]) -> bool {
     }
 
     while i <= last_start {
-        if ascii_lower(haystack[i]) == first && eq_ascii_ci_tail(haystack, i, needle_lower) {
+        if (haystack[i] | mask) == first
+            && (nlen == 1 || eq_ascii_ci_tail(haystack, i, needle_lower))
+        {
             return true;
         }
         i += 1;
@@ -119,30 +172,22 @@ pub fn count_newlines_sse2(buf: &[u8]) -> usize {
 
     #[cfg(target_arch = "x86_64")]
     {
-        use core::arch::x86_64::{
-            __m128i, _mm_cmpeq_epi8, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_sad_epu8,
-            _mm_set1_epi8, _mm_setzero_si128, _mm_srli_si128, _mm_sub_epi8,
-        };
         unsafe {
-            let nl = _mm_set1_epi8(b'\n' as i8);
             let zero = _mm_setzero_si128();
-            while idx + 16 <= len {
-                let remaining_chunks = (len - idx) >> 4;
-                let batch = if remaining_chunks > 255 { 255 } else { remaining_chunks };
+            while idx + 32 <= len {
+                // At most 127 pairs of vectors, so each byte lane sums to at most 254.
+                let last = (len - 32).min(idx + 126 * 32);
                 let mut acc = zero;
-                let mut c = 0usize;
-                while c < batch {
-                    let v = _mm_loadu_si128(buf.as_ptr().add(idx) as *const __m128i);
-                    let eq = _mm_cmpeq_epi8(v, nl);
-                    // Subtracting 0xFF (-1) adds +1 per matching byte lane (max 255).
-                    acc = _mm_sub_epi8(acc, eq);
-                    idx += 16;
-                    c += 1;
+                while idx <= last {
+                    // SAFETY: last leaves room for both loads.
+                    let p = buf.as_ptr().add(idx);
+                    acc = _mm_sub_epi8(acc, eq16(p, b'\n'));
+                    acc = _mm_sub_epi8(acc, eq16(p.add(16), b'\n'));
+                    idx += 32;
                 }
                 let sad = _mm_sad_epu8(acc, zero);
-                let lo = _mm_cvtsi128_si64(sad) as u64;
-                let hi = _mm_cvtsi128_si64(_mm_srli_si128::<8>(sad)) as u64;
-                total += (lo + hi) as usize;
+                let both = _mm_add_epi64(sad, _mm_srli_si128::<8>(sad));
+                total += _mm_cvtsi128_si64(both) as usize;
             }
         }
     }
@@ -238,7 +283,7 @@ mod tests {
                 assert_eq!(count_newlines_sse2(slice), count_nl_scalar(slice));
             }
         }
-        // Exercise multi-batch accumulation (> 255 * 16 = 4080 bytes) with all '\n'
+        // Exercise multiple batches of 127 pairs of 16-byte vectors.
         let huge = vec![b'\n'; 9000];
         assert_eq!(count_newlines_sse2(&huge), 9000);
     }

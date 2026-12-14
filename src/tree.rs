@@ -29,7 +29,7 @@ const _: () = assert!(
     DT_DIR as u16 == S_IFDIR >> 12
         && DT_REG as u16 == S_IFREG >> 12
         && DT_LNK as u16 == S_IFLNK >> 12
-        && MAX_ENTRIES <= i16::MAX as usize + 1
+        && MAX_ENTRIES <= i16::MAX as usize
         && MAX_WALK_DEPTH <= DEPTH_MASK
         && core::mem::size_of::<Entry>() == 16
 );
@@ -98,7 +98,8 @@ impl Entry {
 #[repr(C)]
 pub struct Tree {
     entries: MmapVec<Entry, MAX_ENTRIES>,
-    visible: MmapVec<u32, MAX_ENTRIES>,
+    // Every visible index is a nonnegative i16 tree link.
+    visible: MmapVec<u16, MAX_ENTRIES>,
     arena: MmapBytes<TREE_ARENA_CAP>,
     name_used: usize,
     pub selected: usize,
@@ -177,6 +178,7 @@ impl Tree {
         }
     }
 
+    #[inline(never)]
     pub fn reset(&mut self) {
         self.entries.clear();
         self.visible.clear();
@@ -193,7 +195,7 @@ impl Tree {
     }
 
     pub fn filter_bytes(&self) -> &[u8] {
-        &self.filter.as_slice()[..self.filter_len]
+        crate::checked_prefix(self.filter.as_slice(), self.filter_len)
     }
 
     pub fn entry_path(&self, idx: usize) -> &[u8] {
@@ -204,13 +206,17 @@ impl Tree {
         entry_basename(&self.entries[idx], self.names())
     }
 
-    pub fn load_root(&mut self, root: &RootDir, pin_file: Option<&[u8]>) -> Result<(), FsError> {
-        let res = self.load_dir_children_with(root, -1, pin_file);
-        self.rebuild_visible(root);
+    pub fn load_root(&mut self, root: &RootDir, target: &[u8], pin: bool) -> Result<(), FsError> {
+        let res = self.load_dir_children_with(root, -1, pin.then_some(target));
+        if target.is_empty() {
+            self.rebuild_visible(root);
+        } else if !self.select_rel_path(root, target) && pin {
+            self.root_selected = true;
+        }
         res
     }
 
-    pub fn load_dir_children(&mut self, root: &RootDir, dir_idx: i16) -> Result<(), FsError> {
+    fn load_dir_children(&mut self, root: &RootDir, dir_idx: i16) -> Result<(), FsError> {
         self.load_dir_children_with(root, dir_idx, None)
     }
 
@@ -285,11 +291,11 @@ impl Tree {
             |dents| sys_getdents64(dir_fd.raw(), dents).map(|n| n as usize),
             EINTR,
             |entries, mut rem| {
-                while let Some((name, d_type)) = next_real_dirent(&mut rem) {
+                while let Some((name, d_type, has_slash)) = next_real_dirent(&mut rem) {
                     if name == b".git" || pin_file == Some(name) {
                         continue;
                     }
-                    if frn0::has_byte(name, b'/') {
+                    if has_slash {
                         self.hard_truncated = true;
                         self.truncated = true;
                         continue;
@@ -321,7 +327,7 @@ impl Tree {
                         entries,
                         names,
                         &mut self.name_used,
-                        &parent_scratch[..parent_len],
+                        crate::checked_prefix(parent_scratch, parent_len),
                         name,
                         dir_idx,
                         child_depth,
@@ -379,7 +385,7 @@ impl Tree {
     }
 
     #[inline(never)]
-    pub fn ensure_full_walk(&mut self, root: &RootDir) {
+    fn ensure_full_walk(&mut self, root: &RootDir) {
         if self.full_walk_done {
             return;
         }
@@ -423,34 +429,28 @@ impl Tree {
         }
 
         self.visible.clear();
-        let needle = &self.filter_lower.as_slice()[..self.filter_len];
-        // Pre-order walk over first_child / next_sibling / parent_idx. Children are always
-        // appended after their parent (`load_dir_children`), so the parent chain is finite.
+        // Each entry occurs at most once, so the whole preorder fits in visible.
+        // Children follow their parent in entries, so the parent chain is finite.
+        let entries = self.entries.as_slice();
         let mut cur = self.root_first_child;
-        while cur >= 0 && !self.visible.is_full() {
-            let e = self.entries[cur as usize];
-            let is_dir = e.kind() == EntryKind::Dir;
-            let path = entry_full(&e, self.names());
-            if frn0::path::filter_accepts_entry(filtering, is_dir, path, needle) {
-                let _ = self.visible.push(cur as u32);
+        while cur >= 0 {
+            let mut e = &entries[cur as usize];
+            if self.visible.push(cur as u16).is_none() {
+                break;
             }
-            if is_dir && e.first_child >= 0 && (filtering || e.is_expanded()) {
+            // Only a loaded directory can have a first child.
+            if e.first_child >= 0 && (filtering || e.is_expanded()) {
                 cur = e.first_child;
-                continue;
+            } else {
+                // Climb until this entry has a sibling or we reach the root.
+                while e.next_sibling < 0 && e.parent_idx >= 0 {
+                    e = &entries[e.parent_idx as usize];
+                }
+                cur = e.next_sibling;
             }
-            // Not descending: next sibling, else the next sibling of the nearest ancestor that has one.
-            let mut up = e;
-            cur = loop {
-                if up.next_sibling >= 0 {
-                    break up.next_sibling;
-                }
-                if up.parent_idx < 0 {
-                    break -1;
-                }
-                up = self.entries[up.parent_idx as usize];
-            };
         }
 
+        self.filter_visible();
         if self.visible.len() == 0 {
             self.selected = 0;
             self.scroll = 0;
@@ -543,7 +543,7 @@ impl Tree {
             return true;
         }
         if e.parent_idx >= 0 {
-            let target = e.parent_idx as u32;
+            let target = e.parent_idx as u16;
             if let Some(pos) = self.visible.as_slice().iter().position(|&v| v == target) {
                 self.selected = pos;
                 return true;
@@ -653,7 +653,7 @@ impl Tree {
         }
 
         let mut pos = 0usize;
-        while let Some(ep) = frn0::next_cstr(&scratch[..used], &mut pos) {
+        while let Some(ep) = frn0::next_cstr(crate::checked_prefix(scratch, used), &mut pos) {
             self.expand_rel_chain(root, ep, true);
         }
         if let Some(sel) = select_rel {
@@ -664,11 +664,48 @@ impl Tree {
         Ok(())
     }
 
-    fn reset_filter_view(&mut self, root: &RootDir) {
+    fn reset_filter_view(&mut self, root: &RootDir, new_len: usize) {
+        let old_len = self.filter_len;
+        self.filter_len = new_len;
         self.root_selected = false;
         self.selected = 0;
         self.scroll = 0;
-        self.rebuild_visible(root);
+
+        // Only push_filter_char grows the filter. Every match of the longer
+        // needle also matched its prefix at the same byte offset.
+        if old_len == 0
+            || new_len <= old_len
+            || !self.full_walk_done
+            || (self.truncated | self.hard_truncated)
+            || self.visible.is_full()
+        {
+            self.rebuild_visible(root);
+        } else {
+            self.filter_visible();
+        }
+    }
+
+    fn filter_visible(&mut self) {
+        // Compact either a fresh walk or the previous matches in walk order.
+        // The write index never passes the read index.
+        let needle = crate::checked_prefix(self.filter_lower.as_slice(), self.filter_len);
+        if needle.is_empty() {
+            return;
+        }
+        let names = &self.arena.as_slice()[..NAME_POOL_CAP];
+        let entries = self.entries.as_slice();
+        let visible = self.visible.as_mut_slice();
+        let mut kept = 0;
+        for i in 0..visible.len() {
+            let idx = visible[i];
+            let e = &entries[idx as usize];
+            let is_dir = e.kind() == EntryKind::Dir;
+            if frn0::path::filter_accepts_entry(true, is_dir, entry_full(e, names), needle) {
+                visible[kept] = idx;
+                kept += 1;
+            }
+        }
+        self.visible.truncate(kept);
     }
 
     pub fn push_filter_char(&mut self, ch: char, root: &RootDir) {
@@ -677,23 +714,24 @@ impl Tree {
         if self.filter_len + n > MAX_FILTER_LEN {
             return;
         }
-        for &b in &tmp.as_slice()[..n] {
-            self.filter[self.filter_len] = b;
-            self.filter_lower[self.filter_len] = ascii_lower(b);
-            self.filter_len += 1;
+        let mut len = self.filter_len;
+        for &b in crate::checked_prefix(tmp.as_slice(), n) {
+            self.filter[len] = b;
+            self.filter_lower[len] = ascii_lower(b);
+            len += 1;
         }
-        self.reset_filter_view(root);
+        self.reset_filter_view(root, len);
     }
 
     pub fn pop_filter_char(&mut self, root: &RootDir) -> bool {
         if self.filter_len == 0 {
             return false;
         }
-        self.filter_len -= 1;
-        while self.filter_len > 0 && (self.filter[self.filter_len] & 0xC0) == 0x80 {
-            self.filter_len -= 1;
+        let mut len = self.filter_len - 1;
+        while len > 0 && (self.filter[len] & 0xC0) == 0x80 {
+            len -= 1;
         }
-        self.reset_filter_view(root);
+        self.reset_filter_view(root, len);
         true
     }
 
@@ -702,8 +740,7 @@ impl Tree {
         if self.filter_len == 0 {
             return false;
         }
-        self.filter_len = 0;
-        self.reset_filter_view(root);
+        self.reset_filter_view(root, 0);
         true
     }
 }
@@ -750,24 +787,22 @@ fn alloc_push_entry(
 #[inline(never)]
 fn sort_entry_slice(entries: &mut [Entry], names: &[u8]) {
     let len = entries.len();
-    if len < 2 {
-        return;
-    }
     let mut gap = 1usize;
     while gap < len / 3 {
         gap = gap * 3 + 1;
     }
     while gap >= 1 {
-        let mut i = gap;
-        while i < len {
-            let cur = entries[i];
+        for i in gap..len {
+            let key_dir = entries[i].kind == EntryKind::Dir;
+            let key_name = entry_basename(&entries[i], names);
             let mut j = i;
-            while j >= gap && cmp_entries(&entries[j - gap], &cur, names) > 0 {
-                entries[j] = entries[j - gap];
-                j -= gap;
+            while let Some(prev) = j.checked_sub(gap) {
+                if !comes_after(&entries[prev], key_dir, key_name, names) {
+                    break;
+                }
+                entries.swap(j, prev);
+                j = prev;
             }
-            entries[j] = cur;
-            i += 1;
         }
         gap /= 3;
     }
@@ -775,23 +810,28 @@ fn sort_entry_slice(entries: &mut [Entry], names: &[u8]) {
 
 #[inline(never)]
 fn entry_full<'a>(e: &Entry, names: &'a [u8]) -> &'a [u8] {
-    &names[e.path_off as usize..e.path_off as usize + e.path_len as usize]
+    let off = e.path_off as usize;
+    match names.get(off..off + e.path_len as usize) {
+        Some(path) => path,
+        None => crate::bad_arena_view(),
+    }
 }
 
 #[inline(never)]
 fn entry_basename<'a>(e: &Entry, names: &'a [u8]) -> &'a [u8] {
-    &entry_full(e, names)[e.name_off as usize..]
+    let off = e.path_off as usize;
+    match names.get(off + e.name_off as usize..off + e.path_len as usize) {
+        Some(name) => name,
+        None => crate::bad_arena_view(),
+    }
 }
 
-fn cmp_entries(a: &Entry, b: &Entry, names: &[u8]) -> i32 {
+fn comes_after(a: &Entry, key_dir: bool, key_name: &[u8], names: &[u8]) -> bool {
     let a_dir = a.kind == EntryKind::Dir;
-    let b_dir = b.kind == EntryKind::Dir;
-    if a_dir != b_dir {
-        return if a_dir { -1 } else { 1 };
+    if a_dir != key_dir {
+        return key_dir;
     }
-    let an = entry_basename(a, names);
-    let bn = entry_basename(b, names);
-    cmp_names(an, bn)
+    cmp_names(entry_basename(a, names), key_name) > 0
 }
 
 #[inline(never)]
@@ -811,22 +851,23 @@ fn append_nul_path(dst: &mut [u8], used: &mut usize, a: &[u8], b: &[u8]) -> bool
     }
 }
 
-#[inline(never)]
+#[inline(always)]
 fn cmp_names(an: &[u8], bn: &[u8]) -> i32 {
-    let mut tie = 0i32;
-    let min_len = an.len().min(bn.len());
-    let mut k = 0usize;
-    while k < min_len {
-        let x = an[k];
-        let y = bn[k];
-        let d = (ascii_lower(x) as i32) - (ascii_lower(y) as i32);
+    let mut tie = 0;
+    for (&x, &y) in an.iter().zip(bn) {
+        if x == y {
+            continue;
+        }
+        // ASCII folding adds 32 to each uppercase byte. Keep the raw difference for ties.
+        let raw = i32::from(x) - i32::from(y);
+        let upper = i32::from(x.is_ascii_uppercase()) - i32::from(y.is_ascii_uppercase());
+        let d = raw + 32 * upper;
         if d != 0 {
             return d;
         }
-        if tie == 0 && x != y {
-            tie = (x as i32) - (y as i32);
+        if tie == 0 {
+            tie = raw;
         }
-        k += 1;
     }
     if an.len() != bn.len() {
         return if an.len() < bn.len() { -1 } else { 1 };
@@ -844,8 +885,9 @@ pub fn list_subdirs_matching(
     partial: &[u8],
     dents_buf: &mut [u8],
     pool: &mut [u8],
-    slots: &mut [Entry],
+    slots: &mut MmapVec<Entry, { crate::MAX_TAB_MATCHES }>,
 ) -> usize {
+    slots.clear();
     let Ok(raw_fd) = sys_openat(
         AT_FDCWD,
         dir_abs,
@@ -855,24 +897,20 @@ pub fn list_subdirs_matching(
         return 0;
     };
     let dir_fd = OwnedFd::new(raw_fd);
-    let mut count = 0usize;
     let mut used = 0usize;
     let mut exact_only = false;
 
-    while !(exact_only && count >= slots.len()) {
+    'batches: loop {
         let nread = match sys_getdents64(dir_fd.raw(), dents_buf) {
             Ok(0) => break,
             Ok(n) => n as usize,
             Err(EINTR) => continue,
             Err(_) => break,
         };
-        let mut rem = &dents_buf[..nread];
-        while let Some((name, d_type)) = next_real_dirent(&mut rem) {
-            if exact_only && count >= slots.len() {
-                break;
-            }
+        let mut rem = crate::checked_prefix(dents_buf, nread);
+        while let Some((name, d_type, _)) = next_real_dirent(&mut rem) {
             let exact = name.starts_with(partial);
-            if !exact && (exact_only || count >= slots.len() || !frn0::starts_with_ascii_ci(name, partial)) {
+            if !exact && (exact_only || slots.is_full() || !frn0::starts_with_ascii_ci(name, partial)) {
                 continue;
             }
             let is_dir = d_type == DT_DIR
@@ -885,30 +923,27 @@ pub fn list_subdirs_matching(
             if !is_dir {
                 continue;
             }
+            // A first exact match supersedes every folded match, even if
+            // the name does not fit. Append at the end without moving a tail.
             if exact && !exact_only {
-                exact_only = true;
-                count = 0;
+                slots.clear();
                 used = 0;
             }
+            exact_only = exact;
             let off = used;
-            let Some(rest) = pool.get_mut(used..) else {
-                continue;
-            };
-            let mut c = frn0::BufCursor::new(rest, rest.len());
-            c.push(name);
-            let Some(n) = c.finish() else {
-                continue;
-            };
-            used += n;
-            slots[count] = Entry {
-                path_off: off as u32,
-                path_len: name.len() as u16,
-                ..Entry::ZERO
-            };
-            count += 1;
+            if frn0::replace_range(pool, &mut used, off, off, name) {
+                let _ = slots.push(Entry {
+                    path_off: off as u32,
+                    path_len: name.len() as u16,
+                    ..Entry::ZERO
+                });
+            }
+            if exact_only && slots.is_full() {
+                break 'batches;
+            }
         }
     }
 
-    sort_entry_slice(&mut slots[..count], pool);
-    count
+    sort_entry_slice(slots.as_mut_slice(), pool);
+    slots.len()
 }

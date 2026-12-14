@@ -3,7 +3,9 @@
 
 use crate::editor_buf::{next_char_boundary, prev_char_boundary};
 use crate::input::Event;
-use crate::sanitize::{MAX_COMBINING_MARKS, decode_display_unit, encode_utf8_buf, is_forbidden_unicode};
+use crate::sanitize::{
+    MAX_COMBINING_MARKS, decode_display_unit, encode_utf8_buf, is_forbidden_unicode,
+};
 
 /// Style slot indices matching full `frn`'s `ui::field_styles`:
 /// - `0`: normal text (`\x1b[0m`)
@@ -196,8 +198,14 @@ impl LineField {
     pub fn handle_key(&mut self, buf: &mut [u8], ev: Event) -> Option<bool> {
         let mut edited = false;
         match ev {
-            Event::Left | Event::Right | Event::ShiftLeft | Event::ShiftRight
-            | Event::Home | Event::End | Event::ShiftHome | Event::ShiftEnd => {
+            Event::Left
+            | Event::Right
+            | Event::ShiftLeft
+            | Event::ShiftRight
+            | Event::Home
+            | Event::End
+            | Event::ShiftHome
+            | Event::ShiftEnd => {
                 let (dir, sel) = match ev {
                     Event::Left => (-1, false),
                     Event::Right => (1, false),
@@ -247,29 +255,28 @@ impl LineField {
             return 0;
         }
         let s = &buf[..self.len.min(buf.len())];
-        if self.scroll > self.cur {
-            self.scroll = self.cur;
+        let mut left = self.scroll.min(self.cur);
+        // Only the unit starting at the cursor counts, with at least one cell for the caret.
+        let cur_w = field_cols(s, self.cur, self.cur.saturating_add(1)).max(1);
+        let mut cols = field_cols(s, left, self.cur) + cur_w;
+        while left < self.cur && cols > width {
+            // A single cursor step can skip several malformed bytes, each displayed as '?'.
+            let next = next_char_boundary(s, left);
+            cols -= field_cols(s, left, next.min(self.cur));
+            left = next;
         }
-        let cur_w = s
-            .get(self.cur..)
-            .filter(|r| !r.is_empty())
-            .map_or(1, |r| decode_display_unit(r).2.max(1));
-        while self.scroll < self.cur {
-            let (mut cols, mut i) = (0usize, self.scroll);
-            while i < self.cur {
-                let Some(rem) = s.get(i..).filter(|r| !r.is_empty()) else {
-                    break;
-                };
-                let (_, blen, cw) = decode_display_unit(rem);
-                cols += cw;
-                i += blen;
-            }
-            if cols + cur_w <= width {
-                break;
-            }
-            self.scroll = next_char_boundary(s, self.scroll);
-        }
+        self.scroll = left;
 
+        self.visit_scrolled(s, hint, width, emit)
+    }
+
+    fn visit_scrolled(
+        &self,
+        s: &[u8],
+        hint: &[u8],
+        width: usize,
+        emit: &mut dyn FnMut(&[u8], u8),
+    ) -> usize {
         let sel = self.selection();
         let mut cx = 0usize;
         let mut i = self.scroll;
@@ -291,12 +298,20 @@ impl LineField {
         }
 
         if self.cur >= s.len() && cx < width {
-            let mut rem = if sel.is_none() && !hint.is_empty() { hint } else { b" " };
+            let mut rem = if sel.is_none() && !hint.is_empty() {
+                hint
+            } else {
+                b" "
+            };
             let mut first = true;
             comb = 0;
             while !rem.is_empty() {
                 let (hs, blen, cw) = decode_display_unit(rem);
-                let st = if first { FIELD_STYLE_CURSOR } else { FIELD_STYLE_HINT };
+                let st = if first {
+                    FIELD_STYLE_CURSOR
+                } else {
+                    FIELD_STYLE_HINT
+                };
                 if !emit_field_unit(width, &mut cx, &mut comb, hs, cw, st, first, emit) {
                     break;
                 }
@@ -308,6 +323,20 @@ impl LineField {
         }
         cx
     }
+}
+
+// Sum the widths of units starting in [i, end), decoding each from the full field.
+fn field_cols(s: &[u8], mut i: usize, end: usize) -> usize {
+    let mut cols = 0;
+    while i < end {
+        let Some(rem) = s.get(i..).filter(|r| !r.is_empty()) else {
+            break;
+        };
+        let (_, blen, cw) = decode_display_unit(rem);
+        cols += cw;
+        i += blen;
+    }
+    cols
 }
 
 #[inline(never)]
@@ -368,6 +397,95 @@ fn word_start(s: &[u8], mut i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Original quadratic scroll rule, independent of the new width calculation.
+    fn rescan_scroll(s: &[u8], cur: usize, mut scroll: usize, width: usize) -> usize {
+        if width == 0 {
+            return 0;
+        }
+        scroll = scroll.min(cur);
+        let cur_w = s
+            .get(cur..)
+            .filter(|r| !r.is_empty())
+            .map_or(1, |r| decode_display_unit(r).2.max(1));
+        while scroll < cur {
+            let (mut cols, mut i) = (0, scroll);
+            while i < cur {
+                let Some(rem) = s.get(i..).filter(|r| !r.is_empty()) else {
+                    break;
+                };
+                let (_, blen, cw) = decode_display_unit(rem);
+                cols += cw;
+                i += blen;
+            }
+            if cols + cur_w <= width {
+                break;
+            }
+            scroll = next_char_boundary(s, scroll);
+        }
+        scroll
+    }
+
+    fn compare_scroll(s: &[u8], cur: usize, scroll: usize, anchor: Option<usize>, hint: &[u8]) {
+        for width in [0, 1, 2, 3, 5, 10, 80, 120] {
+            let mut field = LineField {
+                len: s.len(),
+                cur,
+                anchor,
+                scroll,
+            };
+            let reference = LineField {
+                scroll: rescan_scroll(s, cur, scroll, width),
+                ..field
+            };
+            let mut expected = Vec::new();
+            let cols = reference.visit_scrolled(s, hint, width, &mut |bytes, style| {
+                expected.push((bytes.to_vec(), style));
+            });
+            let mut actual = Vec::new();
+            let used = field.visit_visible(s, hint, width, |bytes, style| {
+                actual.push((bytes.to_vec(), style));
+            });
+            assert_eq!(
+                (field.scroll, field.cur, field.anchor, used, actual),
+                (reference.scroll, cur, anchor, cols, expected),
+                "text={s:?} cur={cur} scroll={scroll} anchor={anchor:?} width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_matches_rescan_at_unit_and_invalid_byte_boundaries() {
+        for s in [
+            b"".as_slice(),
+            b"/ab/cdef",
+            "a界e\u{0301}\u{0302}\u{0303}界b".as_bytes(),
+            b"\tA\x00\x01\x1b\x7f\tZ",
+            b"\x80\x81a\xbf\x80b\xff\xc0\xafz\xe2\x82",
+            b"\xe7\x95\x8c\x80\xbfZ/\xf0\x9f\x8c\x80",
+        ] {
+            for cur in 0..=s.len() {
+                for scroll in 0..=s.len() {
+                    for anchor in [None, Some(0), Some(s.len())] {
+                        compare_scroll(s, cur, scroll, anchor, b"");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_path_and_ghost_hint_match_rescan_with_and_without_selection() {
+        let path = "/abc界e\u{0301}\t".repeat(24);
+        let hint = "界e\u{0301}/completion".repeat(12);
+        for cur in [0, path.len() / 2, path.len()] {
+            for scroll in [0, 4, path.len()] {
+                for anchor in [None, Some(1), Some(path.len())] {
+                    compare_scroll(path.as_bytes(), cur, scroll, anchor, hint.as_bytes());
+                }
+            }
+        }
+    }
 
     #[test]
     fn line_field_edits_selection_utf8_and_word_delete() {
@@ -439,7 +557,10 @@ mod tests {
         let mut vis = Vec::new();
         f.visit_visible(&buf, b"", 6, |s, _| vis.extend_from_slice(s));
         let vis_str = core::str::from_utf8(&vis).unwrap();
-        assert!(vis_str.contains('界') && !vis_str.contains('?'), "unexpected: {vis_str:?}");
+        assert!(
+            vis_str.contains('界') && !vis_str.contains('?'),
+            "unexpected: {vis_str:?}"
+        );
 
         // Case 2: Partial selection starting strictly before `scroll` (`a < scroll < new_end`)
         f.set(&mut buf, b"0123456789abcdef");
@@ -453,6 +574,9 @@ mod tests {
         let mut vis2 = Vec::new();
         f.visit_visible(&buf, b"", 6, |s, _| vis2.extend_from_slice(s));
         let vis2_str = core::str::from_utf8(&vis2).unwrap();
-        assert!(vis2_str.contains('界') && !vis2_str.contains('?'), "unexpected: {vis2_str:?}");
+        assert!(
+            vis2_str.contains('界') && !vis2_str.contains('?'),
+            "unexpected: {vis2_str:?}"
+        );
     }
 }
