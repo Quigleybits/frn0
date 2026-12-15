@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=frn0
+GenericName=Minimal Terminal File Browser and Editor
+Comment=Zero-dependency static terminal file browser and safe UTF-8 editor (< 100 KB)
+Exec=frn0 %f
+Icon=frn0
+Terminal=true
+Categories=System;FileTools;FileManager;
+MimeType=text/plain;text/markdown;application/json;application/toml;
+Keywords=files;editor;tree;browser;terminal;minimal;static;

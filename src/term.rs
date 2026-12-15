@@ -336,27 +336,21 @@ impl InputReader {
             && self.state.pos < self.state.len
     }
 
-    /// Flushes already-queued bytes from the read buffer and non-blocking stdin queue
-    /// when opening a destructive unsaved-changes prompt so burst typing cannot accidentally
-    /// hit `D` and discard edits.
-    #[inline(never)]
-    pub fn drain_pending(&mut self) {
-        self.state.pos = 0;
-        self.state.len = 0;
-        let mut tmp = [0u8; 256];
+    /// On prompt open with a burst already pending (buffered, replayed or readable now), taints
+    /// the decoder instead of discarding raw bytes: type-ahead (`Delete`+`\r`, `Ctrl-Q`+`d`)
+    /// decodes to nothing until a 50 ms quiet gap, while bracketed-paste framing in that burst is
+    /// still parsed, so a paste cannot answer the prompt. A lone key leaves input untouched.
+    pub fn guard_prompt(&mut self) {
         let mut pfd = [PollFd {
             fd: STDIN_FD,
             events: POLLIN,
             revents: 0,
         }];
-        for _ in 0..16u32 {
-            match sys_ppoll(&mut pfd, 0) {
-                Ok(n) if n > 0 && (pfd[0].revents & POLLIN) != 0 => match sys_read(STDIN_FD, &mut tmp) {
-                    Ok(r) if r > 0 => continue,
-                    _ => break,
-                },
-                _ => break,
-            }
+        if self.state.pos < self.state.len
+            || self.state.decoder.has_replay()
+            || matches!(sys_ppoll(&mut pfd, 0), Ok(n) if n > 0)
+        {
+            self.state.decoder.set_paste_taint();
         }
     }
 

@@ -2,12 +2,12 @@
 
 *`frn0` is the zero-dependency static sibling of [`frn`](https://github.com/Quigleybits/frn) (`frn` = **file right now**, and short for **fern**, nature's branching file tree) — a pure stable `no_std` Rust static PIE Linux terminal file manager and TUI file browser (`< 100 KB` both in the GitHub Release build and via `cargo install`).*
 
-Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 95.9 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
+Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 95.8 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
 
 ## At a glance (measured on Linux `x86_64`)
 
-- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`95.9 KB` / `95,896 B` with `rust-lld`, `95,920 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`)
-- **Binary size (`cargo install frn0 --locked`):** `< 100 KB` stripped (`97,432 B` with `rust-lld`, `97,456 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`; exact size depends on Rust version and linker)
+- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`95.8 KB` / `95,832 B` with `rust-lld`, `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`)
+- **Binary size (`cargo install frn0 --locked`):** `< 100 KB` stripped (`97,368 B` with `rust-lld`, `97,392 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`; exact size depends on Rust version and linker)
 - **Dependencies:** `0` crates, `0` `libc`, `0` `core::fmt`, `0` shared libraries (`DT_NEEDED = 0`, `PT_INTERP = 0`)
 - **Startup:** `~0.3 ms` cold start
 - **Hardening:** static PIE (`ET_DYN`, `DF_1_PIE`) with kernel ASLR, strict W^X segments, and non-executable `PT_GNU_STACK`
@@ -19,7 +19,7 @@ Two co-installable siblings in one family: **[`frn`](https://github.com/Quigleyb
 
 | | [`frn`](https://github.com/Quigleybits/frn) | `frn0` (this repo) |
 |---|---|---|
-| Binary size | `~990 KB` (`< 1 MB`, glibc dynamic) | `95.9 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `97.4 KB` (`< 100 KB`, `cargo install`, `rustc 1.100.1`), static PIE `no_std` |
+| Binary size | `~990 KB` (`< 1 MB`, glibc dynamic) | `95.8 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `97.4 KB` (`< 100 KB`, `cargo install`, `rustc 1.100.1`), static PIE `no_std` |
 | Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc`, `0` shared libraries |
 | Cold start | `~1.4 ms` | `~0.3 ms` |
 | Editor & preview | `16 MB` editor, undo/redo, find, wrap, syntax coloring, raster headers, `inotify` live reload | `64 KiB` live preview, `1 MiB` UTF-8 editor with exact `CRLF`/`LF` preservation & atomic saves |
@@ -48,10 +48,10 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 
 ### Pre-built static binary (GitHub Releases — < 100 KB)
 
-Download the latest static `x86_64` tarball (`95,896 B` built with `rust-lld`; `95,920 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
+Download the latest static `x86_64` tarball (`95,832 B` built with `rust-lld`; `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
 
 ```sh
-ver=0.1.4 # replace with the latest release tag
+ver=0.1.5 # replace with the latest release tag
 base="https://github.com/Quigleybits/frn0/releases/download/v$ver"
 tgz="frn0-v$ver-x86_64-linux-static.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -59,6 +59,10 @@ curl -fsSLO "$base/SHA256SUMS"
 grep -F "  $tgz" SHA256SUMS | sha256sum -c - &&
   tar -xzf "$tgz" &&
   install -Dm755 "${tgz%.tar.gz}/frn0" ~/.local/bin/frn0
+
+# Optional: desktop app launcher entry and icon
+install -Dm644 "${tgz%.tar.gz}/frn0.svg" ~/.local/share/icons/hicolor/scalable/apps/frn0.svg
+install -Dm644 "${tgz%.tar.gz}/frn0.desktop" ~/.local/share/applications/frn0.desktop
 ```
 
 If you previously installed `frn0` as a local Arch package (`pacman -Qm frn0`), remove it with `sudo pacman -R frn0` and install the pre-built GitHub Release binary above instead.
@@ -71,7 +75,7 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), and a C linker driver
 cargo install frn0 --locked
 ```
 
-This produces a stripped static PIE binary (`97,432 B` with default `rust-lld`; `97,456 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`, measured on `rustc 1.100.1` on Linux `x86_64`). Exact `cargo install` size varies with Rust version and linker; plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~1.5 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
+This produces a stripped static PIE binary (`97,368 B` with default `rust-lld`; `97,392 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`, measured on `rustc 1.100.1` on Linux `x86_64`). Exact `cargo install` size varies with Rust version and linker; plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~1.5 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
 
 ### Build from source (`./build.sh` — < 100 KB)
 
@@ -82,7 +86,7 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), a C linker driver (`c
 ./dist/frn0
 ```
 
-`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`95,896 B` with `rust-lld`, `95,920 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`). To build with GNU `ld.bfd`:
+`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`95,832 B` with `rust-lld`, `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`). To build with GNU `ld.bfd`:
 
 ```sh
 RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" ./build.sh

@@ -332,6 +332,13 @@ impl InputDecoder {
         self.paste_tainted = false;
     }
 
+    /// Drops the rest of the current burst (until a 50 ms quiet gap) without losing
+    /// paste framing: `\x1b[200~`, even split, still enters paste mode.
+    #[inline]
+    pub fn set_paste_taint(&mut self) {
+        self.paste_tainted = true;
+    }
+
     /// Idle poll timeout in milliseconds when the input buffer is empty:
     /// `50` while `paste_tainted`, `250` while outside paste with an active SGR discard
     /// or tentative delayed `[<...` candidate, `-1` otherwise (never expires during active paste).
@@ -362,7 +369,7 @@ impl InputDecoder {
         buf.len() >= if self.in_paste { 1 } else { 2 }
             && ((!self.in_paste && is_prefix(PASTE_START, buf))
                 || (!clean && is_prefix(PASTE_END, buf))
-                || (clean && self.after_lonely_esc && is_prefix(PASTE_START_TAIL, buf)))
+                || (self.after_lonely_esc && is_prefix(PASTE_START_TAIL, buf)))
     }
 
     /// Returns the poll timeout in milliseconds for an incomplete sequence in `buf`:
@@ -378,7 +385,7 @@ impl InputDecoder {
             if buf[0] == 0x1B {
                 return if self.paste_tainted { 50 } else { 25 };
             }
-            if !self.in_paste && !self.paste_tainted && self.after_lonely_esc && buf[0] == b'[' {
+            if self.after_lonely_esc && buf[0] == b'[' {
                 return 50;
             }
         }
@@ -459,18 +466,15 @@ impl InputDecoder {
             self.after_lonely_esc = false;
             return self.decode_paste(buf, final_chunk);
         }
-        if self.paste_tainted {
-            self.after_lonely_esc = false;
-            return self.decode_tainted(buf, final_chunk);
-        }
         if self.after_lonely_esc {
+            // Checked before taint so a lone-ESC-split `[200~` still opens paste while tainted.
             if buf.starts_with(PASTE_START_TAIL) {
                 self.after_lonely_esc = false;
                 self.in_paste = true;
                 self.paste_pending_cr = false;
                 return DecodeStep::Emit(Event::None, PASTE_START_TAIL.len());
             }
-            if buf.starts_with(b"[<") {
+            if !self.paste_tainted && buf.starts_with(b"[<") {
                 self.after_lonely_esc = false;
                 self.cand[0] = b'[';
                 self.cand[1] = b'<';
@@ -482,6 +486,9 @@ impl InputDecoder {
                 return DecodeStep::NeedMore;
             }
             self.after_lonely_esc = false;
+        }
+        if self.paste_tainted {
+            return self.decode_tainted(buf, final_chunk);
         }
 
         let b = buf[0];
@@ -2357,6 +2364,11 @@ mod tests {
     }
 
     fn run_input_state(steps: &[ReaderStep<'_>]) -> (Vec<Event>, usize) {
+        run_prompt_reader(steps, false)
+    }
+
+    /// `prompt`: mirror `main`'s `guard_prompt()` after a prompt-opening Delete / Ctrl-Q burst.
+    fn run_prompt_reader(steps: &[ReaderStep<'_>], prompt: bool) -> (Vec<Event>, usize) {
         let mut state = InputState::new();
         let mut idx = 0usize;
         let mut calls_after_eof = 0usize;
@@ -2397,11 +2409,65 @@ mod tests {
                 },
             );
             events.push(ev);
+            if prompt && matches!(ev, Event::Delete | Event::CtrlQ) && state.pos < state.len {
+                state.decoder.set_paste_taint();
+            }
             if ev == Event::QuitSignal {
                 break;
             }
         }
         (events, calls_after_eof)
+    }
+
+    #[test]
+    fn prompt_guard_drops_burst_keys_but_keeps_bracketed_paste_framing() {
+        use ReaderStep::*;
+        fn run(steps: &[ReaderStep<'_>]) -> Vec<Event> {
+            run_prompt_reader(steps, true).0
+        }
+        let pasted = |s: &str| s.chars().map(Event::PasteChar).collect::<Vec<_>>();
+        // Same-burst type-ahead never answers the prompt; deliberate keys after a quiet gap do.
+        let del_cr = run(&[Bytes(b"\x1b[3~\r\r"), Timeout, Bytes(b"\r")]);
+        assert_eq!(del_cr, [Event::Delete, Event::Enter, Event::QuitSignal]);
+        let quit_d = run(&[Bytes(b"\x11dDs"), Timeout, Bytes(b"d")]);
+        assert_eq!(quit_d, [Event::CtrlQ, Event::Char('d'), Event::QuitSignal]);
+        // A lone prompt key leaves later (scripted or human) answers untouched.
+        let lone = run(&[Bytes(b"\x1b[3~"), Bytes(b"\r")]);
+        assert_eq!(lone, [Event::Delete, Event::Enter, Event::QuitSignal]);
+        // Paste opener in the prompt-key burst (whole, or split after `\x1b[` / lone `\x1b`)
+        // still enters paste mode, so the body is only PasteChar and C0 bytes stay inert.
+        let tail: &[u8] = b"hi\r\x0c\x13\x15\x1b[201~";
+        let mut want = vec![Event::Delete];
+        want.extend(pasted("hi\n"));
+        want.extend([Event::PasteEnd, Event::Enter, Event::QuitSignal]);
+        for (first, rest) in [
+            (&b"\x1b[3~\x1b[200~"[..], &b""[..]),
+            (&b"\x1b[3~\x1b["[..], &b"200~"[..]),
+            (&b"\x1b[3~\x1b"[..], &b"[200~"[..]),
+        ] {
+            for gaps in 0..3 {
+                let mut steps = vec![Bytes(first)];
+                steps.extend((0..gaps).map(|_| Timeout));
+                steps.extend((!rest.is_empty()).then_some(Bytes(rest)));
+                steps.extend([Bytes(tail), Timeout, Bytes(b"\r")]);
+                assert_eq!(run(&steps), want, "{first:?} {gaps} {rest:?}");
+            }
+        }
+        // > INPUT_CAP / > 4 KiB burst: Ctrl-Q + paste in one write, then quiet `d`; and an
+        // unframed 8 KiB type-ahead burst after Delete stays fully suppressed.
+        let mut big = b"\x11\x1b[200~".to_vec();
+        big.extend(b"dear all, so long\r".repeat(600));
+        big.extend(b"\x1b[201~");
+        let mut steps: Vec<_> = big.chunks(400).map(Bytes).collect();
+        steps.extend([Timeout, Bytes(b"d")]);
+        let mut want = vec![Event::CtrlQ];
+        want.extend(pasted(&"dear all, so long\n".repeat(600)));
+        want.extend([Event::PasteEnd, Event::Char('d'), Event::QuitSignal]);
+        assert_eq!(run(&steps), want);
+        let mut burst = b"\x1b[3~".to_vec();
+        burst.extend(b"\r".repeat(8192));
+        let steps: Vec<_> = burst.chunks(400).map(Bytes).collect();
+        assert_eq!(run(&steps), [Event::Delete, Event::QuitSignal]);
     }
 
     #[test]

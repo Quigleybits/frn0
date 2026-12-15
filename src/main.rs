@@ -2696,10 +2696,12 @@ pub fn run_main(arg1: Option<&[u8]>, env: impl FnOnce() -> (Option<&'static [u8]
         if quit {
             break;
         }
-        if !had_prompt && app.prompt.is_some() {
-            input.drain_pending();
+        let opened = !had_prompt && app.prompt.is_some();
+        if opened {
+            input.guard_prompt();
         }
-        if ev == Event::PasteEnd || !input.is_pasting_buffered() {
+        // A new prompt always renders, even with tainted bytes still buffered.
+        if opened || ev == Event::PasteEnd || !input.is_pasting_buffered() {
             if matches!(ev, Event::PasteChar(_)) {
                 app.flush_paste();
             }
