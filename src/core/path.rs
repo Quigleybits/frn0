@@ -60,6 +60,85 @@ pub fn trim_trailing_slashes(mut p: &[u8]) -> &[u8] {
     p
 }
 
+/// Parses a 1-based ASCII base-10 `usize` (`None` when empty, non-digit, `0` or overflowing).
+fn parse_pos_usize(digits: &[u8]) -> Option<usize> {
+    let mut val = 0usize;
+    for &d in digits {
+        if !d.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((d - b'0') as usize)?;
+    }
+    (val > 0).then_some(val)
+}
+
+/// Parses the `LINE` or `LINE:COL` tail of a `+LINE[:COL]` argument (both 1-based).
+fn parse_plus_place(rest: &[u8]) -> Option<(usize, usize)> {
+    match rest.iter().position(|&b| b == b':') {
+        Some(i) => Some((parse_pos_usize(&rest[..i])?, parse_pos_usize(&rest[i + 1..])?)),
+        None => Some((parse_pos_usize(rest)?, 1)),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliAction<'a> {
+    Version,
+    Help,
+    Run {
+        path: Option<&'a [u8]>,
+        pos: Option<(usize, usize)>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliErr {
+    UnknownOption,
+    ExtraArg,
+}
+
+/// Parses `[+LINE[:COL]] [PATH]` with `--` support. A second `--` directly after the first is
+/// skipped (`sudoedit` and `less` add their own). With no path after it, a `+LINE` or that
+/// second `--` is itself the path.
+pub fn parse_cli_args<'a, I: IntoIterator<Item = &'a [u8]>>(args: I) -> Result<CliAction<'a>, CliErr> {
+    let (mut path, mut pos) = (None, None);
+    let (mut spare, mut literal, mut extra) = (None, false, false);
+    for arg in args {
+        if core::mem::take(&mut extra) && arg == b"--" {
+            spare = Some(arg);
+            continue;
+        }
+        if !literal {
+            match arg {
+                b"--" => {
+                    literal = true;
+                    extra = path.is_none() && pos.is_none();
+                    continue;
+                }
+                b"-V" | b"--version" => return Ok(CliAction::Version),
+                b"-h" | b"--help" => return Ok(CliAction::Help),
+                _ if arg.starts_with(b"-") && arg != b"-" => return Err(CliErr::UnknownOption),
+                _ => {}
+            }
+        }
+        if path.is_some() {
+            return Err(CliErr::ExtraArg);
+        }
+        if pos.is_none()
+            && let Some(p) = arg.strip_prefix(b"+").and_then(parse_plus_place)
+        {
+            pos = Some(p);
+            spare = Some(arg);
+            continue;
+        }
+        path = Some(arg);
+    }
+    if path.is_none() && spare.is_some() {
+        path = spare;
+        pos = None;
+    }
+    Ok(CliAction::Run { path, pos })
+}
+
 /// Splits a trailing `:N` (1-based base-10 `usize >= 1`) from a non-empty filename prefix.
 /// Rejects empty prefixes, prefixes ending in `/`, empty/non-digit suffixes, `0`, and overflow.
 #[inline(never)]
@@ -71,14 +150,10 @@ pub fn split_colon_pos(raw: &[u8]) -> Option<(&[u8], usize)> {
         if b == b':' {
             let (prefix, tail) = raw.split_at_checked(i)?;
             let (_, digits) = tail.split_first()?;
-            if prefix.is_empty() || prefix.last() == Some(&b'/') || digits.is_empty() {
+            if prefix.is_empty() || prefix.last() == Some(&b'/') {
                 return None;
             }
-            let mut val = 0usize;
-            for &d in digits {
-                val = val.checked_mul(10)?.checked_add((d - b'0') as usize)?;
-            }
-            return (val > 0).then_some((prefix, val));
+            return Some((prefix, parse_pos_usize(digits)?));
         }
         if !b.is_ascii_digit() {
             return None;
@@ -604,6 +679,58 @@ mod tests {
         assert!(validate_rel_path(b"a/b/c/.gitignore", false));
         assert!(validate_rel_path(b".", true));
         assert!(!validate_rel_path(b".", false));
+    }
+
+    #[test]
+    fn parses_cli_args() {
+        fn run(line: &str) -> Result<CliAction<'_>, CliErr> {
+            parse_cli_args(line.split_whitespace().map(str::as_bytes))
+        }
+        for (line, path, pos) in [
+            ("", None, None),
+            ("--", None, None),
+            ("file", Some("file"), None),
+            ("-- file", Some("file"), None),
+            ("-- -- file", Some("file"), None),
+            ("-- -- -dash.txt", Some("-dash.txt"), None),
+            ("-- -- +57 file", Some("file"), Some((57, 1))),
+            ("-- --", Some("--"), None),
+            ("-- -- --", Some("--"), None),
+            ("+57 file", Some("file"), Some((57, 1))),
+            ("-- +57 file", Some("file"), Some((57, 1))),
+            ("+57 -- file", Some("file"), Some((57, 1))),
+            ("-- +57:10 file", Some("file"), Some((57, 10))),
+            ("+57", Some("+57"), None),
+            ("-- +57", Some("+57"), None),
+            ("-", Some("-"), None),
+            ("-- --version", Some("--version"), None),
+        ] {
+            let path = path.map(str::as_bytes);
+            assert_eq!(run(line), Ok(CliAction::Run { path, pos }), "{line:?}");
+        }
+        for bad in [
+            "-- -- -- file",
+            "+57 +10 file",
+            "+0 file",
+            "+ file",
+            "+abc file",
+            "+5: file",
+            "+:5 file",
+            "+5:0 file",
+            "+1:2:3 file",
+            "+99999999999999999999 file",
+            "a.txt b.txt",
+        ] {
+            assert_eq!(run(bad), Err(CliErr::ExtraArg), "{bad:?}");
+        }
+        for bad in ["-x", "--version=1", "file -x"] {
+            assert_eq!(run(bad), Err(CliErr::UnknownOption), "{bad:?}");
+        }
+        assert_eq!(run("-V"), Ok(CliAction::Version));
+        assert_eq!(run("--help"), Ok(CliAction::Help));
+        // An empty argument stays an (invalid) path and never becomes the default `.`.
+        let empty = CliAction::Run { path: Some(b""), pos: None };
+        assert_eq!(parse_cli_args([&b""[..]]), Ok(empty));
     }
 
     #[test]

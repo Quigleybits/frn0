@@ -2894,6 +2894,27 @@ unsafe fn cstr_to_bytes<'a>(ptr: *const u8) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(ptr, cstr_len(ptr)) }
 }
 
+/// Yields `argv[next..argc]`. Only `frn_main` builds it, from the kernel-supplied vector.
+struct ArgvIter {
+    argv: *const *const u8,
+    next: usize,
+    argc: usize,
+}
+
+impl Iterator for ArgvIter {
+    type Item = &'static [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.argc {
+            return None;
+        }
+        // SAFETY: `next < argc`, and `frn_main` guarantees `argc` immutable NUL-terminated strings.
+        let arg = unsafe { cstr_to_bytes(*self.argv.add(self.next)) };
+        self.next += 1;
+        Some(arg)
+    }
+}
+
 /// Freestanding C-ABI entry bridge invoked exclusively by `_start` in `global_asm!`.
 ///
 /// # Safety
@@ -2904,13 +2925,12 @@ unsafe fn cstr_to_bytes<'a>(ptr: *const u8) -> &'a [u8] {
 ///   and immutable for the lifetime of the process.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn frn_main(argc: usize, argv: *const *const u8) -> i32 {
-    let arg1 = if argc >= 2 && !argv.is_null() {
-        let s = unsafe { cstr_to_bytes(*argv.add(1)) };
-        if s.is_empty() { None } else { Some(s) }
-    } else {
-        None
+    let args = ArgvIter {
+        argv,
+        next: 1,
+        argc: if argv.is_null() { 0 } else { argc.min(65536) },
     };
-    crate::run_main(arg1, || {
+    crate::run_main(args, || {
         let mut home: Option<&[u8]> = None;
         let mut xdg_data_home: Option<&[u8]> = None;
         if !argv.is_null() && argc <= 65536 && unsafe { (*argv.add(argc)).is_null() } {

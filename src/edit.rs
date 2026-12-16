@@ -183,6 +183,8 @@ pub struct Editor {
     paste_len: usize,
     pub state: EditorState,
     pub file_id: FileId,
+    /// The document has no file on disk yet, so the first save must create it.
+    pub is_new: bool,
 }
 
 struct Buffers<'a> {
@@ -225,6 +227,7 @@ impl Editor {
             paste_len: 0,
             state: EditorState::new(),
             file_id: FileId::zeroed(),
+            is_new: false,
         }
     }
 
@@ -305,11 +308,20 @@ impl Editor {
         self.load_or_validate_fd(root, rel_path, &fd, &id, true)
     }
 
+    /// Opens an empty LF document for `rel_path`. Nothing reaches the disk before the first save.
+    pub fn load_new(&mut self, rel_path: &[u8]) {
+        self.clear();
+        self.state.loaded = true;
+        self.is_new = true;
+        self.path_len = frn0::copy_trunc(buffers(&mut self.arena, self.orig_slot).path, rel_path);
+    }
+
     #[inline(never)]
     fn commit_original(&mut self, len: usize, id: FileId) {
         self.orig_slot = !self.orig_slot;
         self.orig_len = len;
         self.file_id = id;
+        self.is_new = false;
         self.paste_len = 0;
         self.state.dirty = false;
     }
@@ -328,7 +340,7 @@ impl Editor {
         let (attrs, snap) = b.aux.split_at_mut(XATTR_CAP);
         let data = crate::checked_prefix(b.work, ser_len);
         let mut new_id = FileId::zeroed();
-        match root.atomic_save(path, &self.file_id, orig, data, attrs, snap, &mut new_id) {
+        match root.atomic_save(path, self.is_new, &self.file_id, orig, data, attrs, snap, &mut new_id) {
             Ok(outcome) => {
                 self.commit_original(ser_len, new_id);
                 Ok((outcome.note, outcome.has_warning))
@@ -341,6 +353,7 @@ impl Editor {
     pub fn clear(&mut self) {
         self.state = EditorState::new();
         self.file_id = FileId::zeroed();
+        self.is_new = false;
         self.path_len = 0;
         self.orig_len = 0;
         self.paste_len = 0;
@@ -351,7 +364,7 @@ impl Editor {
     /// apply a worker-verified `(ctime_sec, ctime_nsec)` captured on the pinned descriptor.
     #[inline(never)]
     pub fn on_renamed(&mut self, old_rel: &[u8], new_rel: &[u8], ctime_update: Option<(i64, u32)>) {
-        if !self.state.loaded {
+        if !self.state.loaded || self.is_new {
             return;
         }
         let Some(suffix) = strip_path_prefix(self.rel_path(), old_rel) else {
@@ -382,6 +395,9 @@ impl Editor {
     ) -> bool {
         if !self.state.loaded {
             return true;
+        }
+        if self.is_new {
+            return false;
         }
         let Buffers { work, path, .. } = buffers(&mut self.arena, self.orig_slot);
         let mut full = frn0::BufCursor::new(work, RAW_SLOT_CAP);

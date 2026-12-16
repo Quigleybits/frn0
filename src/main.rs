@@ -16,9 +16,9 @@ use frn0::input::{
     unpack_mouse,
 };
 use frn0::path::{
-    ExternalOpener, MAX_OSC52_BYTES, MAX_PATH_BYTES, encode_osc52, expand_user_path,
+    CliAction, CliErr, ExternalOpener, MAX_OSC52_BYTES, MAX_PATH_BYTES, encode_osc52, expand_user_path,
     external_opener_for_name, has_unsafe_path_chars, is_path_ancestor_or_eq, last_slash_plus_one,
-    path_display_name, resolve_trash_dir, split_parent_basename, validate_single_component,
+    parse_cli_args, path_display_name, resolve_trash_dir, split_parent_basename, validate_single_component,
 };
 use frn0::{copy_trunc, trim_ascii_start};
 
@@ -45,7 +45,7 @@ const VERSION_COLORED: &[u8] = concat!(
     "\x1b[0m"
 )
 .as_bytes();
-const HELP_CLI: &[u8] = b"Usage: frn0 [DIR | FILE[:LINE[:COL]]]\n\
+const HELP_CLI: &[u8] = b"Usage: frn0 [+LINE[:COL]] [DIR | FILE[:LINE[:COL]]]\n\
   PATH       Directory or file to edit (default: .)\n\
   --version  Print version\n\
   --help     Print help\n";
@@ -274,8 +274,14 @@ impl App {
             frame: FrameBuf::new(),
             tab_slots,
         };
-        app.load_root(file_off, file_total, 0);
-        if let Some(fd) = file_fd {
+        // A file that does not exist yet has no tree row to select and no preview.
+        let is_new = file_fd.is_none() && file_off > 0;
+        app.load_root(if is_new { 0 } else { file_off }, file_total, 0);
+        if is_new {
+            app.editor
+                .load_new(slot_sub(&app.ui, S_TARGET, file_off, file_total));
+            app.focus_editor(true);
+        } else if let Some(fd) = file_fd {
             match app
                 .editor
                 .load_or_validate_fd(&app.root, app.preview.rel_path(), &fd, fid, true)
@@ -433,7 +439,9 @@ impl App {
 
     #[inline(never)]
     fn open_rel_in_editor_slot(&mut self, slot_idx: usize, len: usize, preserve_status: bool) {
-        if self.editor.state.loaded && self.editor.rel_path() == slot_slice(&self.ui, slot_idx, len)
+        if self.editor.state.loaded
+            && !self.editor.is_new
+            && self.editor.rel_path() == slot_slice(&self.ui, slot_idx, len)
         {
             self.focus_editor(!preserve_status);
             return;
@@ -461,14 +469,24 @@ impl App {
             self.set_status(Status::NOFILE, SGR_RED);
             return false;
         }
-        if !self.editor.state.dirty {
+        let was_new = self.editor.is_new;
+        if !self.editor.state.dirty && !was_new {
             self.set_status(Status::ALREADY, SGR_GREEN);
             return true;
         }
         match self.editor.save(&self.root) {
             Ok((msg, has_warning)) => {
                 self.set_status(msg, if has_warning { SGR_YELLOW } else { SGR_GREEN });
-                if self.preview.has_file() && self.preview.rel_path() == self.editor.rel_path() {
+                if was_new {
+                    // Show and select the created file in the tree.
+                    let n = copy_slot(&mut self.ui, S_TMP1, self.editor.rel_path());
+                    let (slots, scratch) = self.ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
+                    let sel = Some(checked_prefix(&slots[S_TMP1], n));
+                    let _ = self.tree.reload_preserving(&self.root, None, sel, scratch);
+                    self.refresh_preview();
+                } else if self.preview.has_file()
+                    && self.preview.rel_path() == self.editor.rel_path()
+                {
                     self.preview.reload(&self.root, None);
                 } else {
                     self.refresh_preview();
@@ -500,7 +518,7 @@ impl App {
             self.set_err(e);
             return;
         }
-        if self.editor.state.loaded && !self.editor.state.dirty {
+        if self.editor.state.loaded && !self.editor.state.dirty && !self.editor.is_new {
             let plen = copy_slot(&mut self.ui, S_TMP2, self.editor.rel_path());
             if let Err(msg) = self
                 .editor
@@ -850,6 +868,7 @@ impl App {
             match open_target(
                 &cur[..parent_end],
                 TARGET_DIR_ONLY,
+                None,
                 target,
                 &mut fid,
                 &mut dummy_pos,
@@ -2630,19 +2649,23 @@ fn expand_bpe(stream: &[u8], out: &mut [u8], mut used: usize) -> usize {
 }
 
 /// Safe entry point invoked from `sys::frn_main`.
-pub fn run_main(arg1: Option<&[u8]>, env: impl FnOnce() -> (Option<&'static [u8]>, Option<&'static [u8]>)) -> i32 {
-    let mut root_arg: &[u8] = b".";
-    if let Some(a1) = arg1 {
-        if a1 == b"--version" || a1 == b"-V" {
-            let _ = write_all(STDOUT_FD, VERSION_LINE);
-            return 0;
-        }
-        if a1 == b"--help" || a1 == b"-h" {
-            let _ = write_all(STDOUT_FD, HELP_CLI);
-            return 0;
-        }
-        root_arg = a1;
-    }
+pub fn run_main(args: impl Iterator<Item = &'static [u8]>, env: impl FnOnce() -> (Option<&'static [u8]>, Option<&'static [u8]>)) -> i32 {
+    let (fd, msg, code): (i32, &[u8], i32) = match parse_cli_args(args) {
+        Ok(CliAction::Run { path, pos }) => return run_app(path.unwrap_or(b"."), pos, env),
+        Ok(CliAction::Version) => (STDOUT_FD, VERSION_LINE, 0),
+        Ok(CliAction::Help) => (STDOUT_FD, HELP_CLI, 0),
+        Err(CliErr::UnknownOption) => (STDERR_FD, b"frn0: unknown option\n", 1),
+        Err(CliErr::ExtraArg) => (STDERR_FD, b"frn0: unexpected extra argument\n", 1),
+    };
+    let _ = write_all(fd, msg);
+    code
+}
+
+fn run_app(
+    root_arg: &[u8],
+    preset_pos: Option<(usize, usize)>,
+    env: impl FnOnce() -> (Option<&'static [u8]>, Option<&'static [u8]>),
+) -> i32 {
 
     let (home, xdg_data_home) = env();
     let mut ui = MmapBytes::<UI_ARENA_CAP>::alloc();
@@ -2650,7 +2673,7 @@ pub fn run_main(arg1: Option<&[u8]>, env: impl FnOnce() -> (Option<&'static [u8]
     let mut pos = (0usize, 0usize);
     let pending = {
         let (slots, _) = ui.as_chunks_mut::<SLOT_SZ, SLOTS_N>();
-        match open_cli_target(root_arg, &mut slots[S_TARGET], &mut fid, &mut pos) {
+        match open_cli_target(root_arg, preset_pos, &mut slots[S_TARGET], &mut fid, &mut pos) {
             Ok(v) => v,
             Err(e) => {
                 let _ = write_all(STDERR_FD, b"frn0: ");

@@ -973,10 +973,13 @@ impl RootDir {
 
     /// Hardened atomic save executed strictly inside a per-root Landlock child worker,
     /// using `O_TMPFILE` + private `0700` dir + cross-dir `RENAME_EXCHANGE`.
+    /// With `is_new`, creates `rel_path` instead and never replaces an existing entry.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn atomic_save(
         &self,
         rel_path: &[u8],
+        is_new: bool,
         expected: &FileId,
         orig_bytes: &[u8],
         data: &[u8],
@@ -995,6 +998,7 @@ impl RootDir {
             None,
             &mut WorkerOp::Save {
                 rel_path,
+                is_new,
                 expected,
                 orig_bytes,
                 data,
@@ -1131,6 +1135,66 @@ impl RootDir {
                 Some(FsError::Unverified)
             }
         }
+    }
+
+    /// First save of a document with no file on disk. Stages the payload in an unnamed `O_TMPFILE`
+    /// under the process umask, then publishes it with `linkat`, which never replaces an entry.
+    #[inline(never)]
+    fn atomic_create_new_inner(
+        &self,
+        rel_path: &[u8],
+        data: &[u8],
+        scratch: &mut [u8],
+        new_id_out: &mut FileId,
+    ) -> Result<u8, FsError> {
+        let Some((parent_rel, basename)) = split_parent_basename(rel_path) else {
+            return Err(FsError::InvalidPath);
+        };
+        let mut st = FileId::zeroed();
+        let parent_fd = self.open_contained(
+            parent_rel,
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+            Want::DIR_OR_ROOT,
+            &mut st,
+        )?;
+        let parent_ino = st.inode();
+        self.verify_parent_contained(parent_rel, &parent_ino)?;
+        match self.stat_child_into(parent_fd.raw(), basename, &mut st) {
+            Ok(()) => return Err(FsError::AlreadyExists),
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let flags = O_RDWR | O_TMPFILE | O_CLOEXEC;
+        let tmp_fd = match openat2_contained(parent_fd.raw(), b".", flags, 0o666) {
+            Ok(fd) => OwnedFd::new(fd),
+            Err(EOPNOTSUPP | EINVAL | EISDIR) => return Err(FsError::ExchangeUnsupported),
+            Err(e) => return Err(map_errno(e)),
+        };
+        write_all(tmp_fd.raw(), data).map_err(map_errno)?;
+        sys_fsync(tmp_fd.raw()).map_err(map_errno)?;
+        self.stat_fd_into(tmp_fd.raw(), &mut st)?;
+        if (st.mode & S_IFMT) != S_IFREG || st.nlink != 0 || st.size != data.len() as u64 {
+            return Err(FsError::Io);
+        }
+        self.verify_parent_contained(parent_rel, &parent_ino)?;
+        let mut pbuf = [0u8; 32];
+        let proc_tmp = format_proc_fd(tmp_fd.raw(), &mut pbuf);
+        sys_linkat(AT_FDCWD, proc_tmp, parent_fd.raw(), basename, AT_SYMLINK_FOLLOW)
+            .map_err(map_errno)?;
+
+        // The file is visible from here on: every later failure is `Unverified`.
+        let dir_sync_warn = fsync_dir_or_path(parent_fd.raw()).is_err();
+        let chunk_len = scratch.len().min(32 * 1024);
+        let verified = self
+            .open_contained(rel_path, O_PATH | O_NOFOLLOW | O_CLOEXEC, Want::REG, new_id_out)
+            .is_ok_and(|_| {
+                new_id_out.same_across_exchange(&st)
+                    && verify_fd_bytes(tmp_fd.raw(), data, &mut scratch[..chunk_len])
+            });
+        if !verified {
+            return Err(FsError::Unverified);
+        }
+        Ok((dir_sync_warn as u8) << 1)
     }
 
     #[inline(never)]
@@ -1855,11 +1919,19 @@ impl RootDir {
             let res = match op {
                 WorkerOp::Save {
                     rel_path,
+                    is_new: true,
+                    data,
+                    xattr_scratch,
+                    ..
+                } => self.atomic_create_new_inner(rel_path, data, xattr_scratch, &mut r.id),
+                WorkerOp::Save {
+                    rel_path,
                     expected,
                     orig_bytes,
                     data,
                     xattr_scratch,
                     xattr_snap,
+                    ..
                 } => self.atomic_save_inner(
                     rel_path,
                     expected,
@@ -3310,6 +3382,7 @@ struct TrashArgs<'a> {
 enum WorkerOp<'a, 'b> {
     Save {
         rel_path: &'a [u8],
+        is_new: bool,
         expected: &'a FileId,
         orig_bytes: &'a [u8],
         data: &'a [u8],
@@ -3349,6 +3422,8 @@ fn openat2_contained(dirfd: i32, rel: &[u8], flags: u64, mode: u64) -> Result<i3
 }
 
 const TARGET_NO_SYM: u8 = 16;
+/// Last `open_target` pass: pin the parent of a literal CLI leaf that must still be absent.
+const STEP_NEW_FILE: u8 = 3;
 pub const TARGET_DIR_ONLY: u8 = 4;
 pub const TARGET_CLI: u8 = 8;
 
@@ -3384,16 +3459,18 @@ fn open_opath_stat(
 /// (`RootDir` for dirs; parent `RootDir` + verified `file_fd` for regular files).
 /// Pins the intended parent BEFORE probing a non-dot leaf and verifies live parent
 /// binding before adopting it as workspace. With `TARGET_CLI`, enforces `openat2`
-/// `RESOLVE_NO_SYMLINKS` across EVERY component (including `:LINE[:COL]` fallbacks).
+/// `RESOLVE_NO_SYMLINKS` across EVERY component (including `:LINE[:COL]` fallbacks), and turns a
+/// missing leaf into a new-file target. `preset_pos` (`+LINE[:COL]`) probes the literal path only.
 #[inline(never)]
 pub fn open_target(
     path: &[u8],
     mode: u8,
+    preset_pos: Option<(usize, usize)>,
     resolved_out: &mut [u8; 4096],
     file_id_out: &mut FileId,
     pos_out: &mut (usize, usize),
 ) -> Result<PendingSwitch, FsError> {
-    *pos_out = (0, 0);
+    *pos_out = preset_pos.unwrap_or((0, 0));
     if path.is_empty() || path.len() > MAX_PATH_BYTES || frn0::has_byte(path, 0) {
         return Err(FsError::InvalidPath);
     }
@@ -3435,10 +3512,17 @@ pub fn open_target(
                     0
                 };
             }
-            let lfd = open_opath_stat(dirfd, name, lflags, &mut leaf_st, &mut lmnt)?;
+            let lfd = match open_opath_stat(dirfd, name, lflags, &mut leaf_st, &mut lmnt) {
+                Err(FsError::NotFound) if step == STEP_NEW_FILE && pfd.raw() >= 0 => {
+                    return Ok((pfd, OwnedFd::new(-1)));
+                }
+                r => r?,
+            };
             let ft = leaf_st.mode & S_IFMT;
             let err = if ft == S_IFLNK {
                 Some(FsError::SymlinkBlocked)
+            } else if ft == S_IFDIR && preset_pos.is_some() {
+                Some(FsError::NotRegularFile)
             } else if ft == S_IFDIR {
                 (step > 0 || is_canon).then_some(FsError::NotFound)
             } else if dir_only {
@@ -3458,23 +3542,28 @@ pub fn open_target(
         })();
         match res {
             Ok((pfd, lfd)) => break (pfd, lfd, leaf),
-            Err(FsError::NotFound) if is_cli && !dir_only && step < 2 => {
-                let Some((prefix, num)) = split_colon_pos(cur) else {
-                    return Err(FsError::NotFound);
-                };
-                *pos_out = if step == 0 {
-                    (num, 1)
+            // A filled `leaf_st` means `DIR:LINE` reached a directory, which stays `NotFound`.
+            Err(FsError::NotFound)
+                if is_cli && !dir_only && step < STEP_NEW_FILE && leaf_st.mode == 0 =>
+            {
+                if step < 2
+                    && preset_pos.is_none()
+                    && let Some((prefix, num)) = split_colon_pos(cur)
+                {
+                    *pos_out = if step == 0 { (num, 1) } else { (num, pos_out.0) };
+                    cur = prefix;
+                    step += 1;
                 } else {
-                    (num, pos_out.0)
-                };
-                cur = prefix;
-                step += 1;
+                    *pos_out = (0, 0);
+                    cur = path;
+                    step = STEP_NEW_FILE;
+                }
             }
             Err(e) => return Err(e),
         }
     };
     let is_dir = (leaf_st.mode & S_IFMT) == S_IFDIR;
-    let (root_fd, root_st, flag, _held_pin) = if is_dir {
+    let (root_fd, root_st, flag, held_pin) = if is_dir {
         (lfd, &leaf_st, lmnt, pfd)
     } else {
         (pfd, &parent_st, pmnt, lfd)
@@ -3489,15 +3578,18 @@ pub fn open_target(
         if is_canon {
             leaf_st.pin = file_id_out.pin;
         }
+        let is_new = held_pin.raw() < 0;
         let file_fd = match root.open_regular_file(leaf_name, file_id_out) {
-            Ok(fd) => fd,
+            Ok(fd) => Some(fd),
+            Err(FsError::NotFound) if is_new => None,
             Err(FsError::SymlinkBlocked) if no_sym == 0 => {
                 file_id_out.pin = leaf_st.pin;
-                return reopen_ctrl_l_canon(_held_pin.raw(), resolved_out, file_id_out);
+                return reopen_ctrl_l_canon(held_pin.raw(), resolved_out, file_id_out);
             }
             Err(e) => return Err(e),
         };
-        if !file_id_out.same_inode(&leaf_st) {
+        // Also refuses a new-file leaf that appeared after the probe.
+        if file_fd.is_some() && !file_id_out.same_inode(&leaf_st) {
             return Err(FsError::ChangedOnDisk);
         }
         let dir_len = root.resolve_live_root_abs(resolved_out, &mut leaf_st)?;
@@ -3518,7 +3610,7 @@ pub fn open_target(
         if let Some(dst) = resolved_out.get_mut(file_off..) {
             frn0::copy_trunc(dst, leaf_name);
         }
-        (dir_len, Some(file_fd), file_off, file_total)
+        (dir_len, file_fd, file_off, file_total)
     };
     Ok(PendingSwitch {
         root,
@@ -3545,6 +3637,7 @@ fn reopen_ctrl_l_canon(
     open_target(
         &canon.as_slice()[..n & MAX_PATH_BYTES],
         TARGET_NO_SYM,
+        None,
         resolved_out,
         file_id_out,
         &mut dummy,
@@ -3558,18 +3651,19 @@ pub fn open_path_target(
     file_id_out: &mut FileId,
 ) -> Result<PendingSwitch, FsError> {
     let mut dummy = (0, 0);
-    open_target(abs_path, 0, resolved_out, file_id_out, &mut dummy)
+    open_target(abs_path, 0, None, resolved_out, file_id_out, &mut dummy)
 }
 
-/// Safely opens a CLI target (`DIR` or `FILE[:LINE[:COL]]`) with literal-first probing
+/// Safely opens a CLI target (`DIR`, `FILE[:LINE[:COL]]` or a new file) with literal-first probing
 /// and `O_NOFOLLOW` leaf-symlink containment.
 pub fn open_cli_target(
     arg: &[u8],
+    preset_pos: Option<(usize, usize)>,
     resolved_out: &mut [u8; 4096],
     file_id_out: &mut FileId,
     pos_out: &mut (usize, usize),
 ) -> Result<PendingSwitch, FsError> {
-    open_target(arg, TARGET_CLI, resolved_out, file_id_out, pos_out)
+    open_target(arg, TARGET_CLI, preset_pos, resolved_out, file_id_out, pos_out)
 }
 
 #[inline(never)]

@@ -2,12 +2,12 @@
 
 *`frn0` is the zero-dependency static sibling of [`frn`](https://github.com/Quigleybits/frn) (`frn` = **file right now**, and short for **fern**, nature's branching file tree) — a pure stable `no_std` Rust static PIE Linux terminal file manager and TUI file browser (`< 100 KB` both in the GitHub Release build and via `cargo install`).*
 
-Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 95.8 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
+Classic 64 KB machines like the Commodore 64 fit complete, responsive software into 64 KB because zero bloat came along for the ride. `frn0` brings that discipline to modern Linux — a 98.4 KB GitHub Release binary (~1.5× a C64's RAM) — while keeping Rust memory safety (`#![deny(unsafe_code)]` outside its isolated syscall and SSE2 modules), RAII `OwnedFd` descriptors, `openat2` folder containment, and per-root Landlock write confinement.
 
 ## At a glance (measured on Linux `x86_64`)
 
-- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`95.8 KB` / `95,832 B` with `rust-lld`, `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`)
-- **Binary size (`cargo install frn0 --locked`):** `< 100 KB` stripped (`97,368 B` with `rust-lld`, `97,392 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`; exact size depends on Rust version and linker)
+- **Binary size (GitHub Release / `./build.sh`):** `< 100 KB` stripped (`98.4 KB` / `98,360 B` with `rust-lld`, `98,368 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`)
+- **Binary size (`cargo install frn0 --locked`):** `< 100 KB` stripped (`99,880 B` with `rust-lld`, `99,904 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`; exact size depends on Rust version and linker)
 - **Dependencies:** `0` crates, `0` `libc`, `0` `core::fmt`, `0` shared libraries (`DT_NEEDED = 0`, `PT_INTERP = 0`)
 - **Startup:** `~0.3 ms` cold start
 - **Hardening:** static PIE (`ET_DYN`, `DF_1_PIE`) with kernel ASLR, strict W^X segments, and non-executable `PT_GNU_STACK`
@@ -19,7 +19,7 @@ Two co-installable siblings in one family: **[`frn`](https://github.com/Quigleyb
 
 | | [`frn`](https://github.com/Quigleybits/frn) | `frn0` (this repo) |
 |---|---|---|
-| Binary size | `~990 KB` (`< 1 MB`, glibc dynamic) | `95.8 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `97.4 KB` (`< 100 KB`, `cargo install`, `rustc 1.100.1`), static PIE `no_std` |
+| Binary size | `~990 KB` (`< 1 MB`, glibc dynamic) | `98.4 KB` (`< 100 KB`, GitHub Release / `./build.sh`) or `99.9 KB` (`< 100 KB`, `cargo install`, `rustc 1.100.1`), static PIE `no_std` |
 | Dependencies | `2` crates (`libc`, `unicode-segmentation`) | `0` crates, `0` `libc`, `0` shared libraries |
 | Cold start | `~1.4 ms` | `~0.3 ms` |
 | Editor & preview | `16 MB` editor, undo/redo, find, wrap, syntax coloring, raster headers, `inotify` live reload | `64 KiB` live preview, `1 MiB` UTF-8 editor with exact `CRLF`/`LF` preservation & atomic saves |
@@ -48,10 +48,10 @@ Kernel notes: `frn0` needs Linux `5.19+` (Landlock ABI 2) to save, create, renam
 
 ### Pre-built static binary (GitHub Releases — < 100 KB)
 
-Download the latest static `x86_64` tarball (`95,832 B` built with `rust-lld`; `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
+Download the latest static `x86_64` tarball (`98,360 B` built with `rust-lld`; `98,368 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`) and `SHA256SUMS` from [GitHub Releases](https://github.com/Quigleybits/frn0/releases):
 
 ```sh
-ver=0.1.5 # replace with the latest release tag
+ver=0.1.6 # replace with the latest release tag
 base="https://github.com/Quigleybits/frn0/releases/download/v$ver"
 tgz="frn0-v$ver-x86_64-linux-static.tar.gz"
 curl -fsSLO "$base/$tgz"
@@ -75,7 +75,7 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), and a C linker driver
 cargo install frn0 --locked
 ```
 
-This produces a stripped static PIE binary (`97,368 B` with default `rust-lld`; `97,392 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`, measured on `rustc 1.100.1` on Linux `x86_64`). Exact `cargo install` size varies with Rust version and linker; plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~1.5 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
+This produces a stripped static PIE binary (`99,880 B` with default `rust-lld`; `99,904 B` with GNU `ld.bfd` via `RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" cargo install frn0 --locked`, measured on `rustc 1.100.1` on Linux `x86_64`). Exact `cargo install` size varies with Rust version and linker; plain `cargo install` does not apply `./build.sh`'s extra LLVM size flags or strip ELF section headers, so the binary is `~1.5 KB` larger than the `< 100 KB` GitHub Release / `./build.sh` binary while keeping the exact same static PIE, zero-`libc`, zero-`core::fmt`, `openat2`, and Landlock security properties.
 
 ### Build from source (`./build.sh` — < 100 KB)
 
@@ -86,7 +86,7 @@ Requires `x86_64` Linux, stable Rust (`edition = "2024"`), a C linker driver (`c
 ./dist/frn0
 ```
 
-`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`95,832 B` with `rust-lld`, `95,856 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`). To build with GNU `ld.bfd`:
+`build.sh` builds with `--locked`, verifies zero `core::fmt` symbols in the unstripped binary, strips section headers, and writes the `< 100 KB` static PIE binary to `dist/frn0` (`98,360 B` with `rust-lld`, `98,368 B` with GNU `ld.bfd`, measured on `rustc 1.100.1`). To build with GNU `ld.bfd`:
 
 ```sh
 RUSTFLAGS="-C linker=gcc -C link-arg=-fuse-ld=bfd" ./build.sh
@@ -104,14 +104,17 @@ cargo test --lib --locked
 frn0                            # browse the current directory
 frn0 /path/to/dir               # browse a specific directory
 frn0 src/main.rs                # open a file directly in the editor
+frn0 newfile.txt                # edit a new file (created on first save)
 frn0 src/main.rs:42             # open a file at line 42
 frn0 src/main.rs:42:5           # open a file at line 42, column 5
-GIT_EDITOR=frn0 git commit      # use frn0 directly as GIT_EDITOR
+frn0 +42 src/main.rs            # +LINE[:COL] before or after -- (frn0 -- +42:5 src/main.rs)
+frn0 -- -- file                 # -- and doubled -- -- (sudoedit / less v / $EDITOR)
+GIT_EDITOR=frn0 git commit      # works directly as EDITOR, SUDO_EDITOR, and GIT_EDITOR
 frn0 --version                  # print version (-V)
 frn0 --help                     # print usage (-h)
 ```
 
-CLI symlink targets (including symlinks pointing inside the same folder or through an intermediate symlink directory) are refused with `symlink blocked` before entering the terminal — open the real path instead.
+Opening a non-existent file in an existing folder starts an empty editor buffer and writes nothing until the first save (`Ctrl-S` or Save at quit), which stages an unnamed `O_TMPFILE` in the Landlock-confined worker and publishes it exclusively via `linkat` — quitting without saving leaves nothing on disk. `+LINE[:COL]` works before or after `--` (matching `less`'s `v` command), and an extra leading `--` after `--` is skipped when another argument follows (matching `sudoedit`); a lone `frn0 -- +42` or `frn0 -- --` is treated as a literal filename. CLI symlink targets (including symlinks pointing inside the same folder or through an intermediate symlink directory) are refused with `symlink blocked` before entering the terminal — open the real path instead.
 
 Press `F1` (or `Alt-H`) in browse, preview, edit, or input-field modes for the in-app keybindings overlay (ignored during confirmation prompts), `Ctrl-L` to jump directly to a folder or file via the path bar, and `Ctrl-Q` to quit.
 
