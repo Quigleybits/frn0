@@ -1,4 +1,4 @@
-# frn0
+# <img src="contrib/frn0.svg" alt="frn0 logo" width="40" height="40" align="absmiddle"> frn0
 
 *`frn0` is the zero-dependency static sibling of [`frn`](https://github.com/Quigleybits/frn) (`frn` = **file right now**, and short for **fern**, nature's branching file tree) — a pure stable `no_std` Rust static PIE Linux terminal file manager and TUI file browser (`< 100 KB` both in the GitHub Release build and via `cargo install`).*
 
