@@ -2489,6 +2489,12 @@ const fn sig_bit(sig: i32) -> u64 {
 }
 
 const HANDLED_WAIT_MASK: u64 = sig_bit(SIGINT) | sig_bit(SIGTERM) | sig_bit(SIGWINCH);
+/// Default-fatal signals that restore the TTY and re-raise unless inherited as `SIG_IGN`.
+const HUP_QUIT_MASK: u64 = sig_bit(SIGHUP) | sig_bit(SIGQUIT);
+const _: () = assert!(
+    FORK_BLOCK_MASK & CHILD_DFL_MASK & HUP_QUIT_MASK == HUP_QUIT_MASK
+        && HANDLED_WAIT_MASK & HUP_QUIT_MASK == 0
+);
 
 #[inline]
 pub fn display_tty_fd() -> i32 {
@@ -2503,9 +2509,10 @@ extern "C" fn handle_term(_sig: i32) {
     TERM_FLAG.store(true, Ordering::Relaxed);
 }
 
-/// Async-signal-safe crash handler for SIGSEGV, SIGBUS, SIGABRT (runs on SA_ONSTACK):
-/// restores saved termios and terminal modes on the actual display TTY, resets SIG_DFL,
-/// unblocks `sig`, and re-raises via `tgkill`.
+/// Async-signal-safe handler for SIGSEGV, SIGBUS, SIGABRT, SIGHUP and SIGQUIT (runs on
+/// SA_ONSTACK): restores saved termios and terminal modes on the actual display TTY (best
+/// effort once the terminal has gone), resets SIG_DFL, unblocks `sig`, and re-raises via
+/// `tgkill` so the default action (exit status, QUIT core dump) applies.
 extern "C" fn handle_fatal_crash(sig: i32) {
     if IN_WORKER.load(Ordering::Acquire) {
         sys_exit_group(128 + sig);
@@ -2594,6 +2601,15 @@ fn install_sig(sig: i32, handler: extern "C" fn(i32), extra_flags: u64) -> Resul
     sigaction_set(sig, handler as *const () as usize, SA_RESTORER | SA_ONSTACK | extra_flags)
 }
 
+/// Current `sa_handler` of `sig` (`0` = SIG_DFL, `1` = SIG_IGN), read without changing it.
+fn sigaction_handler(sig: i32) -> Result<usize, i32> {
+    let mut old = SigAction { sa_handler: 0, sa_flags: 0, sa_restorer: 0, sa_mask: 0 };
+    unsafe {
+        raw_syscall_unit(SYS_RT_SIGACTION, sig as usize, 0, &mut old as *mut SigAction as usize, 8, 0)
+    }?;
+    Ok(old.sa_handler)
+}
+
 pub fn enter_raw_terminal() -> Result<(u16, u16), i32> {
     // 1. Verify both stdin and display stdout are terminals BEFORE mutating any state.
     let mut orig: Termios = unsafe { core::mem::zeroed() };
@@ -2626,19 +2642,28 @@ pub fn enter_raw_terminal() -> Result<(u16, u16), i32> {
     // 4. Install and check EVERY signal handler BEFORE changing terminal modes
     //    (resetting SIGCHLD to SIG_DFL so inherited SIG_IGN cannot break wait4,
     //    and ignoring SIGPIPE so writing to a closed wl-copy pipe returns EPIPE).
+    //    INT/TERM only set a flag for ppoll. The rest restore the TTY and re-raise; an
+    //    inherited ignore of HUP/QUIT is kept, and an inherited block stays in both masks.
+    const SIGS: [u8; 7] = [
+        SIGINT as u8, SIGTERM as u8, SIGSEGV as u8, SIGBUS as u8, SIGABRT as u8, SIGHUP as u8,
+        SIGQUIT as u8,
+    ];
     let crash = SA_NODEFER | SA_RESETHAND;
     if let Err(e) = install_sig_dfl(SIGCHLD)
         .and_then(|()| install_sig_ign(SIGPIPE))
         .and_then(|()| install_sig(SIGWINCH, handle_winch, 0))
         .and_then(|()| {
-            [SIGINT, SIGTERM]
-                .into_iter()
-                .try_for_each(|sig| install_sig(sig, handle_term, 0))
-        })
-        .and_then(|()| {
-            [SIGSEGV, SIGBUS, SIGABRT]
-                .into_iter()
-                .try_for_each(|sig| install_sig(sig, handle_fatal_crash, crash))
+            SIGS.iter().try_for_each(|&s| {
+                let sig = i32::from(s);
+                if HUP_QUIT_MASK & sig_bit(sig) != 0 && sigaction_handler(sig)? == 1 {
+                    return Ok(());
+                }
+                if (sig_bit(SIGINT) | sig_bit(SIGTERM)) & sig_bit(sig) != 0 {
+                    install_sig(sig, handle_term, 0)
+                } else {
+                    install_sig(sig, handle_fatal_crash, crash)
+                }
+            })
         })
     {
         restore_terminal();

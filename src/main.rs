@@ -40,7 +40,7 @@ use crate::tree::{Entry, EntryKind, Tree, list_subdirs_matching};
 const VERSION_LINE: &[u8] = concat!("frn0 ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
 const VERSION_STR: &[u8] = VERSION_LINE.split_at(VERSION_LINE.len() - 1).0;
 const VERSION_COLORED: &[u8] = concat!(
-    "\x1b[38;2;85;113;134mfrn0\x1b[90m ",
+    "\x1b[38;2;137;144;155mfrn0\x1b[90m ",
     env!("CARGO_PKG_VERSION"),
     "\x1b[0m"
 )

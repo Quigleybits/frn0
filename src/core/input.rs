@@ -2420,6 +2420,141 @@ mod tests {
     }
 
     #[test]
+    fn quit_signal_preempts_buffered_input_and_eof_still_quits() {
+        let mut state = InputState::new();
+        state.buf[..3].copy_from_slice(b"abc");
+        state.len = 3;
+        let mut checks = 0usize;
+        let mut fills = 0usize;
+        let mut next = |state: &mut InputState| {
+            state.next_event(
+                || {
+                    checks += 1;
+                    (checks > 1).then_some(Event::QuitSignal)
+                },
+                |_, _| {
+                    fills += 1;
+                    FillResult::Read
+                },
+            )
+        };
+        assert_eq!(next(&mut state), Event::Char('a'));
+        // A pending INT/TERM wins over buffered keys, with no refill.
+        assert_eq!(next(&mut state), Event::QuitSignal);
+        assert_eq!((fills, state.pos, state.len), (0, 1, 3));
+
+        // Without a signal, EOF still quits after the buffered keys, with no poll after EOF.
+        let mut state = InputState::new();
+        let mut fills = 0usize;
+        let mut events = Vec::new();
+        loop {
+            let ev = state.next_event(
+                || None,
+                |s, _| {
+                    fills += 1;
+                    if fills > 1 {
+                        return FillResult::Eof;
+                    }
+                    s.buf[..2].copy_from_slice(b"\x11d");
+                    s.len = 2;
+                    FillResult::Read
+                },
+            );
+            events.push(ev);
+            if ev == Event::QuitSignal {
+                break;
+            }
+        }
+        assert_eq!(events, [Event::CtrlQ, Event::Char('d'), Event::QuitSignal]);
+        assert_eq!(fills, 2);
+    }
+
+    #[test]
+    fn taint_requires_a_full_idle_wait() {
+        use ReaderStep::*;
+        // Unlike `run_prompt_reader`, record each requested timeout with the decoder's
+        // `(in_paste, paste_tainted)` state. `Timeout` means that whole wait completed, while
+        // `Retry` (EINTR / EAGAIN) did not.
+        type Trace = (Vec<Event>, Vec<i32>, Vec<(bool, bool)>);
+        fn run(steps: &[ReaderStep<'_>]) -> Trace {
+            let mut state = InputState::new();
+            let (mut idx, mut events) = (0usize, Vec::new());
+            let (mut waits, mut modes) = (Vec::new(), Vec::new());
+            loop {
+                let ev = state.next_event(
+                    || None,
+                    |s, ms| {
+                        waits.push(ms);
+                        modes.push((s.decoder.in_paste, s.decoder.paste_tainted));
+                        if s.pos > 0 {
+                            s.buf.copy_within(s.pos..s.len, 0);
+                            s.len -= s.pos;
+                            s.pos = 0;
+                        }
+                        let Some(st) = steps.get(idx) else { return FillResult::Eof };
+                        idx += 1;
+                        match st {
+                            Bytes(b) => {
+                                s.buf[s.len..s.len + b.len()].copy_from_slice(b);
+                                s.len += b.len();
+                                FillResult::Read
+                            }
+                            Retry => FillResult::Retry,
+                            Timeout => FillResult::Timeout,
+                            Eof => FillResult::Eof,
+                        }
+                    },
+                );
+                events.push(ev);
+                // Mirror `guard_prompt()`: a prompt key with input still buffered taints.
+                if matches!(ev, Event::Delete | Event::CtrlQ) && state.pos < state.len {
+                    state.decoder.set_paste_taint();
+                }
+                if ev == Event::QuitSignal {
+                    return (events, waits, modes);
+                }
+            }
+        }
+        let (f, t) = (false, true);
+        // Buffered continuation and retried waits stay suppressed. Only the completed 50 ms
+        // wait clears the taint, so exactly one fresh key arrives.
+        let (events, waits, modes) = run(&[
+            Bytes(b"\x1b[3~\r\x13y"),
+            Retry,
+            Bytes(b"\rq\x11"),
+            Retry,
+            Timeout,
+            Bytes(b"d"),
+        ]);
+        assert_eq!(events, [Event::Delete, Event::Char('d'), Event::QuitSignal]);
+        assert_eq!(waits, [-1, 50, 50, 50, 50, -1, -1]);
+        assert_eq!(modes, [(f, f), (f, t), (f, t), (f, t), (f, t), (f, f), (f, f)]);
+
+        // Paste framing in the burst survives a tainted timeout: the body stays paste text.
+        let (events, waits, modes) = run(&[
+            Bytes(b"\x11\x1b[200~a"),
+            Timeout,
+            Bytes(b"\rb\x1b[201~"),
+            Timeout,
+            Bytes(b"d"),
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::CtrlQ,
+                Event::PasteChar('a'),
+                Event::PasteChar('\n'),
+                Event::PasteChar('b'),
+                Event::PasteEnd,
+                Event::Char('d'),
+                Event::QuitSignal
+            ]
+        );
+        assert_eq!(waits, [-1, 50, -1, 50, -1, -1]);
+        assert_eq!(modes, [(f, f), (t, t), (t, f), (f, t), (f, f), (f, f)]);
+    }
+
+    #[test]
     fn prompt_guard_drops_burst_keys_but_keeps_bracketed_paste_framing() {
         use ReaderStep::*;
         fn run(steps: &[ReaderStep<'_>]) -> Vec<Event> {

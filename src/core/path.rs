@@ -602,12 +602,18 @@ pub fn ends_with_ascii_ci(hay: &[u8], suffix_lower: &[u8]) -> bool {
         && eq_ascii_ci(&hay[hay.len() - suffix_lower.len()..], suffix_lower)
 }
 
-/// Returns `true` for `.desktop` and `.directory` entries (ASCII case-insensitive, including
-/// literal dotfile names and non-UTF-8 stems), which must NEVER be launched externally.
+/// Returns `true` for `.desktop`, `.directory` and `.kdelnk` names, which must NEVER be
+/// launched externally. Matches the basename's last extension ASCII case-insensitively,
+/// including literal dotfile names and non-UTF-8 stems, after ignoring final ASCII spaces
+/// and periods. The check is name-based only; the caller's path is never trimmed.
 #[inline(never)]
 pub fn is_desktop_entry(path: &[u8]) -> bool {
-    let base = path_display_name(path);
-    ends_with_ascii_ci(base, b".desktop") || ends_with_ascii_ci(base, b".directory")
+    let mut base = path_display_name(path);
+    while let [rest @ .., b' ' | b'.'] = base {
+        base = rest;
+    }
+    // Each `.` doubles as the nonzero tag byte of its packed record.
+    ext_scan(base, b".desktop\0.directory\0.kdelnk\0", 0).is_some()
 }
 
 /// External opener dispatch matching full `frn`'s Omarchy defaults + `xdg-open`.
@@ -620,11 +626,19 @@ pub enum ExternalOpener {
 
 /// Looks up the extension of `base` (the bytes after its last `.` at index > 0) in a packed
 /// `<tag><ext>\0` table, ASCII case-insensitive, and returns the tag byte of the match.
-#[inline(never)]
+/// A leading `.` never starts an extension, so dotfiles such as `.mp3` match nothing.
+#[inline(always)]
 pub fn ext_tag(base: &[u8], table: &[u8]) -> Option<u8> {
+    ext_scan(base, table, 1)
+}
+
+/// Shared scanner for `ext_tag` and `is_desktop_entry`: the extension starts after the last
+/// `.` at index `first` or later and must be nonempty.
+#[inline(never)]
+fn ext_scan(base: &[u8], table: &[u8], first: usize) -> Option<u8> {
     let mut dot = base.len();
     for (i, &b) in base.iter().enumerate() {
-        if b == b'.' && i > 0 {
+        if b == b'.' && i >= first {
             dot = i;
         }
     }
@@ -997,6 +1011,91 @@ mod tests {
         assert!(!filter_accepts_entry(true, true, b"src", b"src"));
         assert!(filter_accepts_entry(true, false, b"src/main.rs", b"src"));
         assert!(!filter_accepts_entry(true, false, b"src/main.rs", b"xyz"));
+    }
+
+    #[test]
+    fn desktop_suffixes_trim_only_final_ascii_dots_and_spaces() {
+        for p in [
+            &b"a.Desktop"[..],
+            b"b.DIRECTORY",
+            b"c.KdeLnk",
+            b".desktop",
+            b"/tmp/.Directory",
+            b"/tmp/sub/.KDELNK",
+            b"/tmp/\xff\xfe.kdelnk",
+            b"\xc3(.DeskTop",
+            b"x.desktop.",
+            b"x.desktop ",
+            b"x.Directory. . ..  ",
+            b"x.kdelnk .",
+            b".desktop ..",
+            b"/tmp/x.desktop/",
+            b"/tmp/x.kdelnk. //",
+            b"x.txt.desktop",
+        ] {
+            assert!(is_desktop_entry(p), "{p:?}");
+        }
+        for p in [
+            &b""[..],
+            b"/",
+            b".",
+            b"...",
+            b"   ",
+            b". . .",
+            b"/tmp/. .",
+            b"desktop",
+            b"/tmp/kdelnk",
+            b"x.desktop.txt",
+            b"x.directory.bak",
+            b"x.desktop.bak ",
+            b"a.kdelnk/notes",
+            b"x.desktop\t",
+            b"x.desktop\t.",
+            b"x.desktopx",
+            b"x.desk top",
+            b"x.de",
+        ] {
+            assert!(!is_desktop_entry(p), "{p:?}");
+        }
+        // The trim applies to a borrowed basename only; display and lookup names keep their bytes.
+        assert_eq!(path_display_name(b"/tmp/x.desktop. "), b"x.desktop. ");
+        assert!(ends_with_ascii_ci(b"X.DESKTOP", b".desktop"));
+    }
+
+    #[test]
+    fn extension_tags_keep_media_and_hidden_name_rules() {
+        use ExternalOpener::{AudioMpv, VideoOmacut, XdgOpen};
+        let media = [
+            ("mp3", AudioMpv), ("wav", AudioMpv), ("flac", AudioMpv), ("ogg", AudioMpv),
+            ("opus", AudioMpv), ("m4a", AudioMpv), ("aac", AudioMpv), ("mp4", VideoOmacut),
+            ("mkv", VideoOmacut), ("webm", VideoOmacut), ("mov", VideoOmacut), ("avi", VideoOmacut),
+            ("pdf", XdgOpen), ("png", XdgOpen), ("jpg", XdgOpen), ("jpeg", XdgOpen), ("gif", XdgOpen),
+            ("webp", XdgOpen), ("bmp", XdgOpen), ("svg", XdgOpen), ("avif", XdgOpen), ("heic", XdgOpen),
+        ];
+        for (ext, want) in media {
+            for name in [format!("a.{ext}"), format!("a.b.{}", ext.to_ascii_uppercase())] {
+                assert_eq!(external_opener_for_name(name.as_bytes(), false), Some(want), "{name}");
+            }
+            // A leading dot names a hidden file, not an extension.
+            assert_eq!(external_opener_for_name(format!(".{ext}").as_bytes(), false), None);
+        }
+        assert_eq!(external_opener_for_name(b".a.MP3", false), Some(AudioMpv));
+        assert_eq!(external_opener_for_name(b"/m/.a.mp3", false), Some(AudioMpv));
+        assert_eq!(external_opener_for_name(b"x.mp3.", false), None);
+        assert_eq!(external_opener_for_name(b"x.mp3.", true), Some(XdgOpen));
+        assert_eq!(external_opener_for_name(b"x.mp3 ", false), None);
+        assert_eq!(external_opener_for_name(b"a.mp3.txt", false), None);
+        assert_eq!(external_opener_for_name(b"mp3", false), None);
+        assert_eq!(external_opener_for_name(b"x.", false), None);
+        assert_eq!(external_opener_for_name(b"", false), None);
+        assert_eq!(external_opener_for_name(b"x.desktop", false), None);
+        let colors = b"\x24md\0\x23toml\0";
+        assert_eq!(ext_tag(b"README.MD", colors), Some(0x24));
+        assert_eq!(ext_tag(b"a.b.toml", colors), Some(0x23));
+        assert_eq!(ext_tag(b".md", colors), None);
+        assert_eq!(ext_tag(b".", colors), None);
+        assert_eq!(ext_tag(b"", colors), None);
+        assert_eq!(ext_tag(b"x.mdx", colors), None);
     }
 
     #[test]

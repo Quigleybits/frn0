@@ -335,6 +335,10 @@ impl Tree {
                     ) {
                         self.hard_truncated = true;
                         self.truncated = true;
+                        // Stop reading once no further child of this directory can fit.
+                        if frn0::dir_names_exhausted(names.len() - self.name_used, parent_len) {
+                            return frn0::DirBatchStep::EntriesFull;
+                        }
                         continue;
                     }
                     if entries.is_full() {
@@ -349,7 +353,7 @@ impl Tree {
             frn0::DirLoadOutcome::EntriesFull => {
                 self.hard_truncated = true;
                 self.truncated = true;
-                self.trunc_entries = true;
+                self.trunc_entries |= self.entries.is_full();
             }
             frn0::DirLoadOutcome::IoError => {
                 // Roll back partial batch atomically; leave `loaded` unset so reload/retry works.

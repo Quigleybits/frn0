@@ -328,7 +328,8 @@ pub fn classify_dt_unknown_statx(
     }
 }
 
-/// Per-batch outcome reported by `drive_dir_batches`'s batch callback.
+/// Per-batch outcome reported by `drive_dir_batches`'s batch callback. `EntriesFull` means
+/// the directory can take no further row: the row arena is full, or `dir_names_exhausted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirBatchStep {
     Continue,
@@ -336,7 +337,16 @@ pub enum DirBatchStep {
     IoError,
 }
 
-/// Final outcome of `drive_dir_batches`.
+/// `true` once a name pool with `remaining` free bytes cannot store any further child of a
+/// directory whose stored path is `parent_len` bytes (`0` at the root). The shortest child
+/// needs one name byte, plus `parent/` when nested. Check only after a real rejection: a
+/// long name or the path limit can fail while a shorter sibling still fits.
+#[inline]
+pub const fn dir_names_exhausted(remaining: usize, parent_len: usize) -> bool {
+    remaining == 0 || (parent_len != 0 && remaining - 1 <= parent_len)
+}
+
+/// Final outcome of `drive_dir_batches` (`EntriesFull` as for `DirBatchStep`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirLoadOutcome {
     Done,
@@ -910,6 +920,130 @@ mod tests {
         );
         assert_eq!(outcome5, DirLoadOutcome::Done);
         assert_eq!(entries5, b"yz");
+    }
+
+    #[test]
+    fn dir_batches_stop_only_when_no_child_can_fit() {
+        use crate::path::join_prefixed;
+        use crate::{DirBatchStep, DirLoadOutcome, dir_names_exhausted, drive_dir_batches};
+        const EINTR: i32 = 4;
+        const EIO: i32 = 5;
+
+        // The predicate agrees with the real join for every small parent/remaining pair.
+        for plen in 0..9usize {
+            let parent = vec![b'p'; plen];
+            for rem in 0..16usize {
+                let mut out = vec![0u8; rem];
+                let fits = join_prefixed((plen != 0).then_some(&parent[..]), b"x", &mut out)
+                    .is_some_and(|n| n > 0);
+                assert_eq!(dir_names_exhausted(rem, plen), !fits, "rem {rem} parent {plen}");
+            }
+        }
+        assert!(dir_names_exhausted(0, 0) && !dir_names_exhausted(1, 0));
+        assert!(dir_names_exhausted(6, 5) && !dir_names_exhausted(7, 5));
+        assert!(dir_names_exhausted(1, usize::MAX) && dir_names_exhausted(usize::MAX, usize::MAX - 1));
+
+        struct St {
+            pool: Vec<u8>,
+            used: usize,
+            rows: Vec<Vec<u8>>,
+            hard: bool,
+        }
+        // Mirrors `alloc_push_entry`: the cursor advances only within the pool slice.
+        fn push(s: &mut St, parent: &[u8], name: &[u8]) -> bool {
+            let Some(dst) = s.pool.get_mut(s.used..) else { return false };
+            let Some(n) = join_prefixed((!parent.is_empty()).then_some(parent), name, dst)
+                .filter(|&n| n > 0)
+            else {
+                return false;
+            };
+            s.rows.push(dst[..n].to_vec());
+            s.used += n;
+            true
+        }
+        // Mirrors the tree's batch loop. Reads past the script fail with EIO.
+        let load = |pool: usize, parent: &[u8], pin: Option<&[u8]>, script: &[Result<&[u8], i32>]| {
+            let mut s = St { pool: vec![0; pool], used: 0, rows: Vec::new(), hard: false };
+            if let Some(p) = pin {
+                let _ = push(&mut s, b"", p);
+            }
+            let mut reads = 0usize;
+            let mut buf = [0u8; 128];
+            let out = drive_dir_batches(
+                &mut s,
+                &mut buf,
+                |s| s.rows.len() >= 8,
+                |b| {
+                    let r = script.get(reads).copied().unwrap_or(Err(EIO));
+                    reads += 1;
+                    r.map(|d| {
+                        b[..d.len()].copy_from_slice(d);
+                        d.len()
+                    })
+                },
+                EINTR,
+                |s, batch| {
+                    for name in batch.split(|&c| c == b'\n').filter(|n| !n.is_empty()) {
+                        if name == b".git" || name == b"." || pin == Some(name) {
+                            continue;
+                        }
+                        if !push(s, parent, name) {
+                            s.hard = true;
+                            if dir_names_exhausted(s.pool.len() - s.used, parent.len()) {
+                                return DirBatchStep::EntriesFull;
+                            }
+                            continue;
+                        }
+                        if s.rows.len() >= 8 {
+                            return DirBatchStep::EntriesFull;
+                        }
+                    }
+                    DirBatchStep::Continue
+                },
+            );
+            let rows: Vec<&[u8]> = s.rows.iter().map(|r| &r[..]).collect();
+            (out, reads, rows.join(&b','), s.used, s.hard)
+        };
+
+        // Nested: a long rejection leaves room, a shorter name in the next batch still fits,
+        // and the next rejection (5 B left, 7 B needed) stops before the poisoned third read.
+        let (out, reads, rows, used, hard) =
+            load(20, b"abcde", None, &[Ok(b"ab\nlongername"), Ok(b"x\nyy\nzzz")]);
+        assert_eq!((out, reads, used, hard), (DirLoadOutcome::EntriesFull, 2, 15, true));
+        assert_eq!(rows, b"abcde/ab,abcde/x");
+
+        // Nested 7 B left: a two-byte name is refused but a one-byte name exactly fills.
+        let (out, reads, rows, used, _) =
+            load(15, b"abcde", None, &[Ok(b"ab\nyy\nz\nq"), Ok(b"")]);
+        assert_eq!((out, reads, used), (DirLoadOutcome::EntriesFull, 1, 15));
+        assert_eq!(rows, b"abcde/ab,abcde/z");
+
+        // Root 1 B left: a later one-byte sibling still fits, then EOF ends the listing.
+        let (out, reads, rows, used, hard) = load(4, b"", None, &[Ok(b"abc\nzz\nq"), Ok(b"")]);
+        assert_eq!((out, reads, used, hard), (DirLoadOutcome::Done, 2, 4, true));
+        assert_eq!(rows, b"abc,q");
+
+        // Root 0 B left: the next real child stops the directory without another read.
+        let (out, reads, rows, used, _) = load(3, b"", None, &[Ok(b"abc"), Ok(b"d")]);
+        assert_eq!((out, reads, used), (DirLoadOutcome::EntriesFull, 2, 3));
+        assert_eq!(rows, b"abc");
+
+        // Exact fill, then only ignored records, a pinned duplicate and EINTR before a clean
+        // EOF: the listing stays complete and unflagged.
+        let (out, reads, rows, used, hard) =
+            load(6, b"", Some(b"pin"), &[Ok(b"abc"), Err(EINTR), Ok(b".git\n.\npin"), Ok(b"")]);
+        assert_eq!((out, reads, used, hard), (DirLoadOutcome::Done, 4, 6, false));
+        assert_eq!(rows, b"pin,abc");
+
+        // The path limit refuses a name while the pool has room: keep reading.
+        let deep = vec![b'd'; crate::path::MAX_PATH_BYTES - 5];
+        let (out, reads, rows, _, hard) = load(8192, &deep, None, &[Ok(b"toolong\nabc"), Ok(b"")]);
+        assert_eq!((out, reads, hard), (DirLoadOutcome::Done, 2, true));
+        assert!(rows.ends_with(b"/abc") && !rows.contains(&b','));
+
+        // An I/O failure before exhaustion still reports IoError for the caller's rollback.
+        let (out, reads, _, _, _) = load(20, b"abcde", None, &[Ok(b"ab\nlongername"), Err(EIO)]);
+        assert_eq!((out, reads), (DirLoadOutcome::IoError, 2));
     }
 
     fn hold_len_supported() -> bool {
