@@ -17,9 +17,10 @@ pub const NAME_POOL_CAP: usize = 1024 * 1024;
 pub const MAX_WALK_DEPTH: u8 = 12;
 pub const MAX_FILTER_LEN: usize = 64;
 const GETDENTS_CAP: usize = 32 * 1024;
-const DENTS_OFF: usize = NAME_POOL_CAP;
-const PARENT_OFF: usize = DENTS_OFF + GETDENTS_CAP;
-const TREE_ARENA_CAP: usize = PARENT_OFF + MAX_PATH_BYTES;
+const PARENT_OFF: usize = GETDENTS_CAP;
+// Keep scratch and the first names together. Entry offsets start at the name pool.
+const NAMES_OFF: usize = PARENT_OFF + MAX_PATH_BYTES + 1;
+const TREE_ARENA_CAP: usize = NAMES_OFF + NAME_POOL_CAP;
 
 const DEPTH_MASK: u8 = 0x3f;
 const FLAG_EXPANDED: u8 = 0x40;
@@ -120,9 +121,10 @@ impl Tree {
     #[inline(never)]
     pub fn new() -> Self {
         Self {
-            entries: MmapVec::new(),
-            visible: MmapVec::new(),
+            // Top-down mmap puts visible indices and entries just below scratch.
             arena: MmapBytes::alloc(),
+            visible: MmapVec::new(),
+            entries: MmapVec::new(),
             name_used: 0,
             root_first_child: -1,
             root_loaded: false,
@@ -141,7 +143,7 @@ impl Tree {
 
     #[inline]
     fn names(&self) -> &[u8] {
-        &self.arena.as_slice()[..NAME_POOL_CAP]
+        &self.arena.as_slice()[NAMES_OFF..]
     }
 
     /// Strict bounds-checked entry access (never silently falls back to entry 0).
@@ -199,7 +201,7 @@ impl Tree {
     }
 
     pub fn entry_path(&self, idx: usize) -> &[u8] {
-        entry_full(&self.entries[idx], self.names())
+        entry_full(&self.entries[idx], self.arena.as_slice())
     }
 
     pub fn entry_name(&self, idx: usize) -> &[u8] {
@@ -226,14 +228,15 @@ impl Tree {
         dir_idx: i16,
         pin_file: Option<&[u8]>,
     ) -> Result<(), FsError> {
+        let (scratch, names) = self.arena.as_mut_slice().split_at_mut(NAMES_OFF);
+        let (dents, parent_scratch) = scratch.split_at_mut(PARENT_OFF);
         let (parent_len, child_depth) = if dir_idx < 0 {
             if self.root_loaded {
                 return Ok(());
             }
             (0usize, 0u8)
         } else {
-            let d = dir_idx as usize;
-            let e = self.entries[d];
+            let e = &mut self.entries[dir_idx as usize];
             if e.kind() != EntryKind::Dir || e.is_loaded() {
                 return Ok(());
             }
@@ -241,20 +244,22 @@ impl Tree {
             if edepth >= MAX_WALK_DEPTH {
                 self.hard_truncated = true;
                 self.truncated = true;
-                self.entries[d].set_loaded();
+                e.set_loaded();
                 return Ok(());
             }
             let plen = e.path_len as usize;
             let start = e.path_off as usize;
-            let (names, parent_scratch) = self.arena.as_mut_slice().split_at_mut(PARENT_OFF);
-            frn0::copy_trunc(parent_scratch, &names[start..start + plen]);
-            (plen, edepth + 1)
+            (
+                frn0::copy_trunc(parent_scratch, &names[start..start + plen]),
+                edepth + 1,
+            )
         };
 
-        let dir_path = if parent_len == 0 {
+        let parent = crate::checked_prefix(parent_scratch, parent_len);
+        let dir_path = if parent.is_empty() {
             b".".as_slice()
         } else {
-            &self.arena.as_slice()[PARENT_OFF..PARENT_OFF + parent_len]
+            parent
         };
         let dir_fd = match root.open_dir(dir_path) {
             Ok(fd) => fd,
@@ -266,8 +271,6 @@ impl Tree {
         };
         let start_idx = self.entries.len();
         let start_name_used = self.name_used;
-        let (names, rest) = self.arena.as_mut_slice().split_at_mut(DENTS_OFF);
-        let (dents, parent_scratch) = rest.split_at_mut(GETDENTS_CAP);
 
         // Reserve a row first for a verified direct root file target so truncation
         // (entry or name-pool cap) or `.git` skipping can never omit it from the tree.
@@ -327,7 +330,7 @@ impl Tree {
                         entries,
                         names,
                         &mut self.name_used,
-                        crate::checked_prefix(parent_scratch, parent_len),
+                        parent,
                         name,
                         dir_idx,
                         child_depth,
@@ -368,7 +371,7 @@ impl Tree {
         let end_idx = self.entries.len();
         if end_idx > start_idx {
             let ents = self.entries.as_mut_slice();
-            sort_entry_slice(&mut ents[start_idx..end_idx], &self.arena.as_slice()[..NAME_POOL_CAP]);
+            sort_entry_slice(&mut ents[start_idx..end_idx], names);
             let mut i = start_idx;
             while i < end_idx {
                 ents[i].next_sibling = if i + 1 < end_idx { (i + 1) as i16 } else { -1 };
@@ -696,7 +699,7 @@ impl Tree {
         if needle.is_empty() {
             return;
         }
-        let names = &self.arena.as_slice()[..NAME_POOL_CAP];
+        let arena = self.arena.as_slice();
         let entries = self.entries.as_slice();
         let visible = self.visible.as_mut_slice();
         let mut kept = 0;
@@ -704,7 +707,7 @@ impl Tree {
             let idx = visible[i];
             let e = &entries[idx as usize];
             let is_dir = e.kind() == EntryKind::Dir;
-            if frn0::path::filter_accepts_entry(true, is_dir, entry_full(e, names), needle) {
+            if frn0::path::filter_accepts_entry(true, is_dir, entry_full(e, arena), needle) {
                 visible[kept] = idx;
                 kept += 1;
             }
@@ -812,10 +815,11 @@ fn sort_entry_slice(entries: &mut [Entry], names: &[u8]) {
     }
 }
 
+/// Adds the pool offset here, once, so callers pass the whole tree arena.
 #[inline(never)]
-fn entry_full<'a>(e: &Entry, names: &'a [u8]) -> &'a [u8] {
-    let off = e.path_off as usize;
-    match names.get(off..off + e.path_len as usize) {
+fn entry_full<'a>(e: &Entry, arena: &'a [u8]) -> &'a [u8] {
+    let off = NAMES_OFF + e.path_off as usize;
+    match arena.get(off..off + e.path_len as usize) {
         Some(path) => path,
         None => crate::bad_arena_view(),
     }

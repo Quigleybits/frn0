@@ -38,28 +38,33 @@ pub fn decode_utf8(bytes: &[u8]) -> Option<(char, usize)> {
     if b0 < 0x80 {
         return Some((b0 as char, 1));
     }
-    let (len, mut cp, min_cp) = if (b0 & 0xE0) == 0xC0 {
-        (2usize, (b0 & 0x1F) as u32, 0x80u32)
-    } else if (b0 & 0xF0) == 0xE0 {
-        (3, (b0 & 0x0F) as u32, 0x800)
-    } else if (b0 & 0xF8) == 0xF0 {
-        (4, (b0 & 0x07) as u32, 0x10000)
-    } else {
-        return None;
+    let tail = |i: usize| {
+        let x = *bytes.get(i)?;
+        ((x & 0xC0) == 0x80).then_some(u32::from(x & 0x3F))
     };
-    if bytes.len() < len {
-        return None;
-    }
-    for &bx in &bytes[1..len] {
-        if (bx & 0xC0) != 0x80 {
+    let mut cp = (u32::from(b0 & 0x1F) << 6) | tail(1)?;
+    let mut len = 2;
+    if b0 >= 0xE0 {
+        // E0 80..=9F is overlong. F0..=FF carry an extra bit here and always pass.
+        if cp < 0x20 {
             return None;
         }
-        cp = (cp << 6) | ((bx & 0x3F) as u32);
-    }
-    if cp < min_cp {
+        cp = (cp << 6) | tail(2)?;
+        len = 3;
+        if b0 >= 0xF0 {
+            core::hint::cold_path();
+            // Keep four lead bits so that F5..=FF decode above U+10FFFF.
+            cp = ((cp & 0xFFFF) << 6) | tail(3)?;
+            if cp < 0x10000 {
+                return None;
+            }
+            len = 4;
+        }
+    } else if b0 < 0xC2 {
         return None;
     }
-    char::from_u32(cp).map(|c| (c, len))
+    // Rejects surrogates and values above U+10FFFF.
+    Some((char::from_u32(cp)?, len))
 }
 
 /// Validates that `bytes` is valid UTF-8 and contains no NUL bytes.
@@ -493,6 +498,35 @@ mod tests {
             buf[i..i + text.len()].copy_from_slice(text);
             assert!(is_valid_utf8_no_nul(&buf));
             assert!(!is_valid_utf8_no_nul(&buf[..i + text.len() - 1]));
+        }
+    }
+
+    #[test]
+    fn decode_matches_core_utf8_for_scalars_and_malformed_sequences() {
+        fn check(seq: &[u8]) {
+            let want = (1..=seq.len().min(4))
+                .find_map(|n| core::str::from_utf8(&seq[..n]).ok())
+                .and_then(|s| Some((s.chars().next()?, s.len())));
+            assert_eq!(decode_utf8(seq), want, "{seq:02X?}");
+        }
+        check(&[]);
+        for ch in '\0'..=char::MAX {
+            let mut buf = [b'x'; 5];
+            let len = ch.encode_utf8(&mut buf).len();
+            assert_eq!(decode_utf8(&buf), Some((ch, len)));
+            assert_eq!(decode_utf8(&buf[..len - 1]), None);
+        }
+        // Every lead with boundary continuations: overlongs, surrogates, above U+10FFFF, F5..=FF.
+        const TAILS: [u8; 10] = [0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xFF];
+        for b0 in 0..=255 {
+            for b1 in TAILS {
+                for b2 in TAILS {
+                    for b3 in TAILS {
+                        let seq = [b0, b1, b2, b3];
+                        (1..=4).for_each(|n| check(&seq[..n]));
+                    }
+                }
+            }
         }
     }
 

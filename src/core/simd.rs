@@ -80,23 +80,31 @@ pub(crate) fn skip_ascii_line_suffix(mut buf: &[u8]) -> &[u8] {
     buf
 }
 
-/// Nonzero masks indicate CRLF and bare LF. Return the last predecessor for the scalar tail.
+/// CRLF and bare LF masks, last predecessor for the scalar tail, and LF count over bytes 1 through i.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) fn line_ending_masks(raw: &[u8]) -> (i32, i32, usize) {
-    let (mut paired, mut bare, mut i) = (0, 0, 0);
+pub(crate) fn line_ending_masks(raw: &[u8]) -> (i32, i32, usize, usize) {
+    let mut i = 0;
     // SAFETY: both loads fit. Each LF lane sees its preceding byte.
     unsafe {
+        let zero = _mm_setzero_si128();
+        let (mut paired, mut bare, mut counts) = (zero, zero, zero);
         while i + 17 <= raw.len() {
             let p = raw.as_ptr().add(i);
-            let lf = _mm_movemask_epi8(eq16(p.add(1), b'\n'));
-            let cr = _mm_movemask_epi8(eq16(p, b'\r'));
-            paired |= lf & cr;
-            bare |= lf & !cr;
+            let bytes = _mm_loadu_si128(p.add(1).cast());
+            let lf = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(b'\n' as i8));
+            // Subtracting 0xff changes LF from 10 to 11. All other bytes stay the same.
+            // Sum absolute differences into 64-bit lanes on every block.
+            counts = _mm_add_epi64(counts, _mm_sad_epu8(bytes, _mm_sub_epi8(bytes, lf)));
+            let cr = eq16(p, b'\r');
+            paired = _mm_or_si128(paired, _mm_and_si128(cr, lf));
+            bare = _mm_or_si128(bare, _mm_andnot_si128(cr, lf));
             i += 16;
         }
+        let both = _mm_add_epi64(counts, _mm_srli_si128::<8>(counts));
+        let nl = _mm_cvtsi128_si64(both) as usize;
+        (_mm_movemask_epi8(paired), _mm_movemask_epi8(bare), i, nl)
     }
-    (paired, bare, i)
 }
 
 /// SSE2-accelerated case-insensitive ASCII substring search.

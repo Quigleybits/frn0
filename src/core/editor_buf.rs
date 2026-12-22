@@ -3,7 +3,9 @@
 //! Zero unsafe, zero allocation, exact CRLF/LF round-trip preservation, and
 //! accurate Unicode display column calculation via `width_table`.
 
-use crate::crlf::{LineEnding, detect_line_ending, normalize_with_ending, serialize_with_ending};
+use crate::crlf::{
+    LineEnding, detect_line_ending_and_count, normalize_with_ending, serialize_with_ending,
+};
 use crate::sanitize::{
     decode_display_unit, encode_utf8_buf, is_valid_utf8_no_nul, resolve_cursor_base,
     sanitized_display_cols,
@@ -66,22 +68,22 @@ impl EditorState {
         if !is_valid_utf8_no_nul(raw) {
             return Err(LoadFailure::Binary);
         }
-        let ending = detect_line_ending(raw);
+        let (ending, nl) = detect_line_ending_and_count(raw);
         if ending == LineEnding::Mixed {
             return Err(LoadFailure::Mixed);
         }
         if !commit {
             return Ok(());
         }
-        // Avoid a partial CRLF write over the cached prefix on capacity failure.
-        if raw.len() > buf.len() && raw.len() - count_newlines_sse2(raw) > buf.len() {
+        // Only pure CRLF drops one byte per LF. Check before touching the cached prefix.
+        if raw.len() > buf.len() && (ending == LineEnding::Lf || raw.len() - nl > buf.len()) {
             return Err(LoadFailure::Exceeds);
         }
         let Some(nlen) = normalize_with_ending(raw, ending, buf) else {
             return Err(LoadFailure::Exceeds);
         };
         self.len = nlen;
-        self.lines = self.line_count(buf);
+        self.lines = nl + 1;
         self.cursor = 0;
         self.scroll_line = 0;
         (self.top_line, self.top_off) = (0, 0);

@@ -38,6 +38,12 @@ SECTIONS
         *(.text.*filter_visible)
         *(.text.*ensure_full_walk)
         *(.text.*other_char_display_width)
+        *(.text.OUTLINED_FUNCTION_*)
+        *(.text.memcpy)
+        *(.text.*19decode_display_unit)
+        *(.text.*11line_prefix)
+        *(.text.*9RangeFromj*10SliceIndexShE5index*)
+        *(.text.*12display_unit) *(.text.*9line_unit)
         *(.text SORT_BY_ALIGNMENT(.text.*))
     } :text
 

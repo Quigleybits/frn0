@@ -237,6 +237,10 @@ impl App {
                 lens[S_TRASH] = tlen;
             }
         }
+        // Group UI, preview, frame and tab slots before the cold editor mapping.
+        // With top-down mmap, the tree then grows away from these pages.
+        let preview = Preview::new();
+        let frame = FrameBuf::new();
         let tab_slots = MmapVec::new();
         let mut app = Self {
             focus: Focus::Tree,
@@ -268,10 +272,10 @@ impl App {
             pending_delete: None,
             pending_file_id: FileId::zeroed(),
             ui,
-            tree: Tree::new(),
-            preview: Preview::new(),
+            preview,
+            frame,
             editor: Editor::new(),
-            frame: FrameBuf::new(),
+            tree: Tree::new(),
             tab_slots,
         };
         // A file that does not exist yet has no tree row to select and no preview.

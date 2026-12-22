@@ -13,16 +13,22 @@ pub enum LineEnding {
 /// Detects whether `raw` uses pure CRLF (`\r\n`), pure LF (`\n`), or mixed
 /// CRLF + LF endings (`LineEnding::Mixed`).
 pub fn detect_line_ending(raw: &[u8]) -> LineEnding {
+    detect_line_ending_and_count(raw).0
+}
+
+pub(crate) fn detect_line_ending_and_count(raw: &[u8]) -> (LineEnding, usize) {
     #[cfg(target_arch = "x86_64")]
-    let (mut crlf, mut bare_lf, mut i) = crate::simd::line_ending_masks(raw);
+    let (mut crlf, mut bare_lf, mut i, mut nl) = crate::simd::line_ending_masks(raw);
     #[cfg(not(target_arch = "x86_64"))]
-    let (mut crlf, mut bare_lf, mut i) = (0, 0, 0);
+    let (mut crlf, mut bare_lf, mut i, mut nl) = (0, 0, 0, 0);
     // The vector and scalar windows both start with a predecessor byte.
     if raw.first() == Some(&b'\n') {
         bare_lf = 1;
+        nl += 1;
     }
     while i + 1 < raw.len() {
         if raw[i + 1] == b'\n' {
+            nl += 1;
             if raw[i] == b'\r' {
                 crlf = 1;
             } else {
@@ -31,44 +37,20 @@ pub fn detect_line_ending(raw: &[u8]) -> LineEnding {
         }
         i += 1;
     }
-    if crlf == 0 {
+    let ending = if crlf == 0 {
         LineEnding::Lf
     } else if bare_lf == 0 {
         LineEnding::Crlf
     } else {
         LineEnding::Mixed
-    }
+    };
+    (ending, nl)
 }
 
 /// Normalizes `raw` using an already-detected `ending` into internal LF-delimited bytes
 /// inside `out`, returning the written length or `None` if `ending == Mixed` or `out` overflows.
 pub fn normalize_with_ending(raw: &[u8], ending: LineEnding, out: &mut [u8]) -> Option<usize> {
-    match ending {
-        LineEnding::Lf => {
-            let (dst, _) = out.split_at_mut_checked(raw.len())?;
-            dst.copy_from_slice(raw);
-            Some(raw.len())
-        }
-        LineEnding::Crlf => {
-            let mut w = 0usize;
-            let mut i = 0usize;
-            while i < raw.len() {
-                if w >= out.len() {
-                    return None;
-                }
-                if raw[i] == b'\r' && i + 1 < raw.len() && raw[i + 1] == b'\n' {
-                    out[w] = b'\n';
-                    i += 2;
-                } else {
-                    out[w] = raw[i];
-                    i += 1;
-                }
-                w += 1;
-            }
-            Some(w)
-        }
-        LineEnding::Mixed => None,
-    }
+    convert(raw, ending, out, false)
 }
 
 /// Normalizes `raw` into internal LF-delimited bytes inside `out`.
@@ -86,39 +68,67 @@ pub fn normalize_to_lf(raw: &[u8], out: &mut [u8]) -> Option<(usize, LineEnding)
 /// `ending` into `out`, returning the serialized byte length or `None` if `out`
 /// is too small or `ending` is `LineEnding::Mixed`.
 pub fn serialize_with_ending(lf_buf: &[u8], ending: LineEnding, out: &mut [u8]) -> Option<usize> {
+    convert(lf_buf, ending, out, true)
+}
+
+#[inline(never)]
+fn convert(raw: &[u8], ending: LineEnding, out: &mut [u8], expand: bool) -> Option<usize> {
     match ending {
-        LineEnding::Mixed => None,
+        LineEnding::Mixed => return None,
         LineEnding::Lf => {
-            let (dst, _) = out.split_at_mut_checked(lf_buf.len())?;
-            dst.copy_from_slice(lf_buf);
-            Some(lf_buf.len())
+            out.get_mut(..raw.len())?.copy_from_slice(raw);
+            return Some(raw.len());
         }
-        LineEnding::Crlf => {
-            let mut w = 0usize;
-            for &b in lf_buf {
-                if b == b'\n' {
-                    if w + 2 > out.len() {
-                        return None;
-                    }
-                    out[w] = b'\r';
-                    out[w + 1] = b'\n';
-                    w += 2;
-                } else {
-                    if w + 1 > out.len() {
-                        return None;
-                    }
-                    out[w] = b;
-                    w += 1;
-                }
-            }
-            Some(w)
-        }
+        LineEnding::Crlf => {}
     }
+    let mut w = 0usize;
+    for &b in raw {
+        if b == b'\n' {
+            core::hint::cold_path();
+            if expand {
+                if out.len() - w < 2 {
+                    return None;
+                }
+                out[w] = b'\r';
+                w += 1;
+            } else if w != 0 && out[w - 1] == b'\r' {
+                w -= 1;
+            }
+        }
+        *out.get_mut(w)? = b;
+        w += 1;
+    }
+    Some(w)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_leading_lf_and_dense_batches() {
+        let raw = [b'\n'; 16_384];
+        assert_eq!(
+            detect_line_ending_and_count(&raw),
+            (LineEnding::Lf, raw.len())
+        );
+        assert_eq!(
+            detect_line_ending_and_count(b"\n\r\n"),
+            (LineEnding::Mixed, 2)
+        );
+    }
+
+    #[test]
+    fn crlf_load_checks_normalized_capacity_before_writing() {
+        let mut ed = crate::editor_buf::EditorState::new();
+        let mut buf = *b"keep";
+        let raw = b"\r\r\nx\r\n";
+        assert!(ed.load_raw(raw, &mut buf[..3]).is_err());
+        assert_eq!(&buf, b"keep");
+        ed.load_raw(raw, &mut buf).unwrap();
+        assert_eq!(&buf, b"\r\nx\n");
+        assert_eq!((ed.len, ed.lines), (4, 3));
+    }
 
     #[test]
     fn round_trips_crlf_and_lf_with_and_without_trailing_newline() {
